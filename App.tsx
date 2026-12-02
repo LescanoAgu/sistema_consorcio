@@ -288,19 +288,6 @@ function App() {
       setReserveTransactions(updated);
       queryClient.setQueryData(['reserve', consortium.id], updated);
   };
-
-  const handleRefreshHistoryAndUnits = async () => {
-      if (!consortium) return;
-      const newHistory = await getHistory(consortium.id);
-      setHistory(newHistory);
-      queryClient.setQueryData(['history', consortium.id], newHistory);
-
-      if (user) {
-          const updatedUnits = await getUnits(consortium.id, user.email, isConsortiumAdmin);
-          setUnits(updatedUnits);
-          queryClient.setQueryData(['units', consortium.id, user.email, isConsortiumAdmin], updatedUnits);
-      }
-  };
   
   const handleCloseMonth = async (record: SettlementRecord) => {
     if (!consortium) return;
@@ -665,7 +652,7 @@ function App() {
             
             {!loading && view === 'expenses' && userRole === 'ADMIN' && <ExpensesView expenses={expenses} setExpenses={setExpenses} reserveBalance={effectiveSettings.reserveFundBalance} consortiumId={consortium.id} units={units} />}
             
-            {!loading && view === 'history' && userRole === 'ADMIN' && <HistoryView history={history} consortium={consortium} units={units} settings={effectiveSettings} onRefreshData={handleRefreshHistoryAndUnits} />}
+            {!loading && view === 'history' && userRole === 'ADMIN' && <HistoryView history={history} consortium={consortium} units={units} settings={effectiveSettings} />}
             
             {!loading && view === 'user_portal' && (
               <UserPortal userEmail={user.email} consortium={consortium} units={units} expenses={expenses} history={history} payments={payments} settings={effectiveSettings} announcements={announcements} myBookings={bookings} myTickets={maintenanceRequests} documents={documents} onReportPayment={handleReportPayment} />
@@ -681,7 +668,6 @@ function App() {
                   onAddReserveTransaction={handleAddReserveTransaction}
                   onDeleteReserveTransaction={handleDeleteReserveTransaction}
                   onRefreshReserve={handleRefreshReserve}
-                  onRefreshHistoryAndUnits={handleRefreshHistoryAndUnits}
                   onUpdateBankSettings={(newBankData) => handleUpdateSettings({...effectiveSettings, ...newBankData})} 
                   onCloseMonth={handleCloseMonth} 
               />
