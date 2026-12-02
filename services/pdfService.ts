@@ -45,41 +45,34 @@ function drawHeader(doc: jsPDF, consortium: Consortium, title: string, settlemen
     doc.rect(0, 0, pageWidth, 38, 'F');
     doc.setTextColor(255, 255, 255);
     
-    if (consortium.image) { 
-        try { doc.addImage(consortium.image, 'JPEG', 14, 8, 22, 22); } catch (e) { } 
-        doc.setFontSize(18); 
-        doc.setFont("helvetica", "bold"); 
-        doc.text((consortium.name || "CONSORCIO").toUpperCase(), 42, 16);
-        
-        doc.setFontSize(10); 
-        doc.setFont("helvetica", "normal"); 
-        doc.text(consortium.address || "", 42, 22);
-        
-        if (consortium.cuit) {
-            doc.text(`CUIT: ${consortium.cuit}`, 42, 27);
-        }
-    } else {
-        doc.setFontSize(18); 
-        doc.setFont("helvetica", "bold"); 
-        doc.text((consortium.name || "CONSORCIO").toUpperCase(), 14, 16);
-        
-        doc.setFontSize(10); 
-        doc.setFont("helvetica", "normal"); 
-        doc.text(consortium.address || "", 14, 22);
-        
-        if (consortium.cuit) {
-            doc.text(`CUIT: ${consortium.cuit}`, 14, 27);
-        }
+    const nameStr = (consortium.name || "CONSORCIO").toUpperCase();
+    const leftX = consortium.image ? 42 : 14;
+    if (consortium.image) {
+        try { doc.addImage(consortium.image, 'JPEG', 14, 8, 22, 22); } catch (e) { }
+    }
+
+    // Ajustar tamaño de fuente dinámicamente para evitar superposición con el título derecho
+    const nameFontSize = nameStr.length > 26 ? 13.5 : nameStr.length > 20 ? 15.5 : 17;
+    doc.setFontSize(nameFontSize);
+    doc.setFont("helvetica", "bold");
+    doc.text(nameStr, leftX, 16, { maxWidth: pageWidth - leftX - 72 });
+
+    doc.setFontSize(9.5);
+    doc.setFont("helvetica", "normal");
+    doc.text(consortium.address || "", leftX, 23, { maxWidth: pageWidth - leftX - 72 });
+
+    if (consortium.cuit) {
+        doc.text(`CUIT: ${consortium.cuit}`, leftX, 29);
     }
 
     // Título a la derecha
-    doc.setFontSize(12); 
-    doc.setFont("helvetica", "bold"); 
-    doc.text(title, pageWidth - 14, 18, { align: 'right' });
+    doc.setFontSize(11);
+    doc.setFont("helvetica", "bold");
+    doc.text(title, pageWidth - 14, 16, { align: 'right' });
     
-    doc.setFontSize(11); 
-    doc.setFont("helvetica", "normal"); 
-    doc.text(`Período: ${(settlement.month || '-').toUpperCase()}`, pageWidth - 14, 26, { align: 'right' });
+    doc.setFontSize(10);
+    doc.setFont("helvetica", "normal");
+    doc.text(`Período: ${(settlement.month || '-').toUpperCase()}`, pageWidth - 14, 24, { align: 'right' });
 }
 
 function drawFooter(doc: jsPDF, settlement: SettlementRecord, pageWidth: number, yPos: number) {

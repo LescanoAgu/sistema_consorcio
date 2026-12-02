@@ -288,29 +288,40 @@ function App() {
       setReserveTransactions(updated);
       queryClient.setQueryData(['reserve', consortium.id], updated);
   };
+
+  const handleRefreshHistoryAndUnits = async () => {
+      if (!consortium) return;
+      const newHistory = await getHistory(consortium.id);
+      setHistory(newHistory);
+      queryClient.setQueryData(['history', consortium.id], newHistory);
+
+      if (user) {
+          const updatedUnits = await getUnits(consortium.id, user.email, isConsortiumAdmin);
+          setUnits(updatedUnits);
+          queryClient.setQueryData(['units', consortium.id, user.email, isConsortiumAdmin], updatedUnits);
+      }
+  };
   
   const handleCloseMonth = async (record: SettlementRecord) => {
     if (!consortium) return;
-    try {
-        await saveSettlement(consortium.id, record, expenses.map(e => e.id), units);
-        const newHistory = await getHistory(consortium.id);
-        
-        setHistory(newHistory);
-        setExpenses([]);
-        queryClient.setQueryData(['history', consortium.id], newHistory);
-        queryClient.setQueryData(['expenses', consortium.id], []);
-        
-        // Recargar las unidades inmediatamente para que los estados, deudas y saldos a favor aplicados se actualicen en vivo
-        if (user) {
-            const updatedUnits = await getUnits(consortium.id, user.email, isConsortiumAdmin);
-            setUnits(updatedUnits);
-            queryClient.setQueryData(['units', consortium.id, user.email, isConsortiumAdmin], updatedUnits);
-        }
+    await saveSettlement(consortium.id, record, expenses.map(e => e.id), units);
+    const newHistory = await getHistory(consortium.id);
+    
+    setHistory(newHistory);
+    setExpenses([]);
+    queryClient.setQueryData(['history', consortium.id], newHistory);
+    queryClient.setQueryData(['expenses', consortium.id], []);
+    
+    // Recargar las unidades inmediatamente para que los estados, deudas y saldos a favor aplicados se actualicen en vivo
+    if (user) {
+        const updatedUnits = await getUnits(consortium.id, user.email, isConsortiumAdmin);
+        setUnits(updatedUnits);
+        queryClient.setQueryData(['units', consortium.id, user.email, isConsortiumAdmin], updatedUnits);
+    }
 
-        if (view !== 'accounting') {
-            handleSetViewSafe('history');
-        }
-    } catch (e) { alert("Error al cerrar la liquidación."); }
+    if (view !== 'accounting') {
+        handleSetViewSafe('history');
+    }
   };
   
   const handleUpdateSettings = async (newSettings: ConsortiumSettings) => {
@@ -654,7 +665,7 @@ function App() {
             
             {!loading && view === 'expenses' && userRole === 'ADMIN' && <ExpensesView expenses={expenses} setExpenses={setExpenses} reserveBalance={effectiveSettings.reserveFundBalance} consortiumId={consortium.id} units={units} />}
             
-            {!loading && view === 'history' && userRole === 'ADMIN' && <HistoryView history={history} consortium={consortium} units={units} settings={effectiveSettings} />}
+            {!loading && view === 'history' && userRole === 'ADMIN' && <HistoryView history={history} consortium={consortium} units={units} settings={effectiveSettings} onRefreshData={handleRefreshHistoryAndUnits} />}
             
             {!loading && view === 'user_portal' && (
               <UserPortal userEmail={user.email} consortium={consortium} units={units} expenses={expenses} history={history} payments={payments} settings={effectiveSettings} announcements={announcements} myBookings={bookings} myTickets={maintenanceRequests} documents={documents} onReportPayment={handleReportPayment} />
@@ -670,6 +681,7 @@ function App() {
                   onAddReserveTransaction={handleAddReserveTransaction}
                   onDeleteReserveTransaction={handleDeleteReserveTransaction}
                   onRefreshReserve={handleRefreshReserve}
+                  onRefreshHistoryAndUnits={handleRefreshHistoryAndUnits}
                   onUpdateBankSettings={(newBankData) => handleUpdateSettings({...effectiveSettings, ...newBankData})} 
                   onCloseMonth={handleCloseMonth} 
               />

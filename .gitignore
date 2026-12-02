@@ -35,3 +35,7 @@ dist-ssr
 # Firebase cache
 .firebase/
 
+# Local accounting recovery backups
+restauracion_*.json
+
+

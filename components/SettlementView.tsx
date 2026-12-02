@@ -1,7 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { Unit, Expense, ExpenseDistributionType, SettlementRecord, ConsortiumSettings, ViewState, Consortium, Payment } from '../types';
-import { Archive, FileText, Calculator, Calendar, User, Download, CheckSquare } from 'lucide-react';
-import { generateSettlementPDF, generateIndividualCouponPDF } from '../services/pdfService';
+import { Archive, FileText, Calculator, Calendar, User, Download, CheckSquare, AlertTriangle } from 'lucide-react';
+import { generateSettlementPDF, generateIndividualCouponPDF, normalizePeriod } from '../services/pdfService';
+
+const MONTH_NAMES = [
+  'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
+  'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'
+];
 
 const formatCurrency = (amount: number) => {
   return new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amount || 0);
@@ -48,6 +53,28 @@ const SettlementView: React.FC<SettlementViewProps> = ({
   const [testUnitId, setTestUnitId] = useState<string>(''); // Para elegir la UF de prueba
   
   const today = new Date();
+  const initialPeriod = useMemo(() => {
+      let m = today.getMonth();
+      let y = today.getFullYear();
+      const currentLabel = `${MONTH_NAMES[m]} de ${y}`;
+      const alreadyClosedCurrent = history.some(h => normalizePeriod(h.month) === normalizePeriod(currentLabel));
+      // Si el mes actual ya está cerrado en el historial, sugerir automáticamente el mes siguiente
+      if (alreadyClosedCurrent) {
+          m += 1;
+          if (m > 11) { m = 0; y += 1; }
+      }
+      return { monthIndex: m, year: y };
+  }, []);
+
+  const [selectedMonthIndex, setSelectedMonthIndex] = useState<number>(initialPeriod.monthIndex);
+  const [selectedYear, setSelectedYear] = useState<number>(initialPeriod.year);
+
+  const selectedPeriodLabel = `${MONTH_NAMES[selectedMonthIndex]} de ${selectedYear}`;
+  const existingSettlementForPeriod = useMemo(() => {
+      const targetNorm = normalizePeriod(selectedPeriodLabel);
+      return history.find(h => normalizePeriod(h.month) === targetNorm) || null;
+  }, [history, selectedPeriodLabel]);
+
   const nextMonth = new Date(today.getFullYear(), today.getMonth() + 1, 10);
   const nextMonthEnd = new Date(today.getFullYear(), today.getMonth() + 1, 20);
   const [firstDate, setFirstDate] = useState(nextMonth.toISOString().split('T')[0]);
@@ -187,7 +214,7 @@ const SettlementView: React.FC<SettlementViewProps> = ({
       const totalCollected = recentPayments.reduce((sum, p) => sum + p.amount, 0);
 
       const dummyRecord: SettlementRecord = {
-          id: 'preview', month: new Date().toLocaleString('es-AR', { month: 'long', year: 'numeric' }), dateClosed: new Date().toISOString(),
+          id: 'preview', month: selectedPeriodLabel, dateClosed: new Date().toISOString(),
           totalExpenses: totalOrdinary + totalExtraordinary, totalCollected, reserveBalanceStart: reserveBalanceStart,
           reserveContribution, reserveExpense: totalReserveSpent, reserveBalanceAtClose: newReserveBalance,
           firstExpirationDate: firstDate, secondExpirationDate: secondDate, snapshotExpenses: expenses, snapshotPayments: recentPayments, couponMessage,
@@ -245,7 +272,11 @@ const SettlementView: React.FC<SettlementViewProps> = ({
   };
 
   const handleClose = async () => {
-      if(!confirm("¿CONFIRMAR CIERRE DEFINITIVO?\n\n1. Se guardará el historial.\n2. Se actualizará la caja.\n3. Se DESCARGARÁN todos los cupones a tu PC.")) return;
+      if (existingSettlementForPeriod) {
+          alert(`⚠️ BLOQUEADO: Ya existe una liquidación cerrada para "${selectedPeriodLabel.toUpperCase()}".\n\nCambiá el Período a Liquidar para no sobrescribir el historial ni las deudas de ese mes.`);
+          return;
+      }
+      if(!confirm(`¿CONFIRMAR CIERRE DEFINITIVO DE ${selectedPeriodLabel.toUpperCase()}?\n\n1. Se guardará en el historial bajo el período "${selectedPeriodLabel}".\n2. Se generará la cuota de ese período en cada unidad.\n3. Se DESCARGARÁN todos los cupones a tu PC.`)) return;
       setIsProcessing(true);
       
       const { consortiumData } = await preparePDFData();
@@ -256,7 +287,7 @@ const SettlementView: React.FC<SettlementViewProps> = ({
       const totalCollected = recentPayments.reduce((sum, p) => sum + p.amount, 0);
 
       const record: SettlementRecord = {
-          id: '', month: new Date().toLocaleString('es-AR', { month: 'long', year: 'numeric' }), dateClosed: new Date().toISOString(),
+          id: '', month: selectedPeriodLabel, dateClosed: new Date().toISOString(),
           totalExpenses: totalOrdinary + totalExtraordinary, totalCollected, reserveBalanceStart: reserveBalanceStart,
           reserveContribution, reserveExpense: totalReserveSpent, reserveBalanceAtClose: newReserveBalance,
           firstExpirationDate: firstDate, secondExpirationDate: secondDate, snapshotExpenses: expenses, snapshotPayments: recentPayments, couponMessage,
@@ -299,9 +330,9 @@ const SettlementView: React.FC<SettlementViewProps> = ({
               delay += 500;
           });
 
-          alert(`Liquidación Cerrada Exitosamente.\n\nSe están descargando ${unitsToPrint.length} cupones de pago.`);
-      } catch (error) {
-          alert("Error al cerrar el mes.");
+          alert(`Liquidación de ${selectedPeriodLabel.toUpperCase()} cerrada exitosamente.\n\nSe están descargando ${unitsToPrint.length} cupones de pago.`);
+      } catch (error: any) {
+          alert(error?.message || "Error al cerrar el mes.");
       } finally {
           setIsProcessing(false);
       }
@@ -335,14 +366,68 @@ const SettlementView: React.FC<SettlementViewProps> = ({
               <button onClick={handlePreviewPDF} disabled={isProcessing} className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-300 text-slate-700 font-bold rounded-lg hover:bg-slate-50 shadow-sm disabled:opacity-50">
                   {isProcessing ? 'Generando...' : <><FileText className="w-4 h-4" /> Expensa Global</>}
               </button>
-              <button onClick={handleClose} disabled={isProcessing} className="flex items-center gap-2 px-6 py-2 bg-indigo-600 text-white font-bold rounded-lg hover:bg-indigo-700 shadow-lg shadow-indigo-200 disabled:opacity-50 transition-colors">
-                  {isProcessing ? 'Procesando...' : <><Archive className="w-4 h-4" /> Cierre Definitivo</>}
+              <button
+                  onClick={handleClose}
+                  disabled={isProcessing || !!existingSettlementForPeriod}
+                  title={existingSettlementForPeriod ? `El período ${selectedPeriodLabel} ya existe en el historial` : `Cerrar liquidación de ${selectedPeriodLabel}`}
+                  className="flex items-center gap-2 px-6 py-2 bg-indigo-600 text-white font-bold rounded-lg hover:bg-indigo-700 shadow-lg shadow-indigo-200 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              >
+                  {isProcessing ? 'Procesando...' : <><Archive className="w-4 h-4" /> Cerrar {selectedPeriodLabel.toUpperCase()}</>}
               </button>
           </div>
       </div>
 
+      {existingSettlementForPeriod && (
+          <div className="bg-red-50 border-2 border-red-300 rounded-xl p-4 flex items-start gap-3 text-red-800 shadow-sm">
+              <AlertTriangle className="w-6 h-6 text-red-600 shrink-0 mt-0.5" />
+              <div className="text-sm">
+                  <p className="font-black text-red-900">
+                      El período "{selectedPeriodLabel.toUpperCase()}" ya se encuentra cerrado en el Archivo Histórico
+                  </p>
+                  <p className="mt-0.5 text-red-700">
+                      El botón de cierre está bloqueado para evitar sobrescribir el historial y las deudas de ese mes. Seleccioná otro mes en <strong>Período a Liquidar</strong> (por ejemplo, el mes siguiente).
+                  </p>
+              </div>
+          </div>
+      )}
+
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
           <div className="space-y-6">
+              {/* SELECTOR DE PERÍODO A LIQUIDAR */}
+              <div className={`bg-white p-6 rounded-xl shadow-sm border-2 ${existingSettlementForPeriod ? 'border-red-300 bg-red-50/30' : 'border-indigo-200'}`}>
+                  <h3 className="font-bold text-slate-800 mb-1 flex items-center gap-2">
+                      <Calendar className="w-5 h-5 text-indigo-600"/> Período a Liquidar
+                  </h3>
+                  <p className="text-xs text-slate-500 mb-3">
+                      Elegí el mes y año al que corresponde esta liquidación (se imprimirá en los cupones y en el historial).
+                  </p>
+                  <div className="grid grid-cols-2 gap-3">
+                      <div>
+                          <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Mes</label>
+                          <select
+                              value={selectedMonthIndex}
+                              onChange={e => setSelectedMonthIndex(Number(e.target.value))}
+                              className="w-full p-2.5 border border-slate-300 rounded-lg font-bold text-slate-800 bg-white capitalize outline-none focus:ring-2 focus:ring-indigo-500"
+                          >
+                              {MONTH_NAMES.map((m, idx) => (
+                                  <option key={m} value={idx} className="capitalize">{m.charAt(0).toUpperCase() + m.slice(1)}</option>
+                              ))}
+                          </select>
+                      </div>
+                      <div>
+                          <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Año</label>
+                          <select
+                              value={selectedYear}
+                              onChange={e => setSelectedYear(Number(e.target.value))}
+                              className="w-full p-2.5 border border-slate-300 rounded-lg font-bold text-slate-800 bg-white outline-none focus:ring-2 focus:ring-indigo-500"
+                          >
+                              {[today.getFullYear() - 1, today.getFullYear(), today.getFullYear() + 1].map(y => (
+                                  <option key={y} value={y}>{y}</option>
+                              ))}
+                          </select>
+                      </div>
+                  </div>
+              </div>
               <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200">
                   <h3 className="font-bold text-slate-700 mb-4 flex items-center gap-2"><Calculator className="w-5 h-5 text-indigo-500"/> Resumen Financiero</h3>
                   <div className="space-y-3">

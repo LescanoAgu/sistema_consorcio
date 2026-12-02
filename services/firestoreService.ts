@@ -249,10 +249,20 @@ export const deleteBooking = async (consortiumId: string, id: string) => {
     await deleteDoc(doc(db, `consortiums/${consortiumId}/bookings`, id));
 };
 
-export const saveSettlement = async (consortiumId: string, record: SettlementRecord, expenseIdsToRemove: string[], units: Unit[]) => {
+export const saveSettlement = async (
+    consortiumId: string,
+    record: SettlementRecord,
+    expenseIdsToRemove: string[],
+    units: Unit[],
+    allowOverwrite: boolean = false
+) => {
     const historyRef = collection(db, `consortiums/${consortiumId}/history`);
     const q = query(historyRef, where('month', '==', record.month), limit(1));
     const snapshot = await getDocs(q);
+
+    if (!snapshot.empty && !allowOverwrite) {
+        throw new Error(`Ya existe una liquidación cerrada para "${record.month}". Selecciona otro período para evitar sobrescribir el historial.`);
+    }
 
     // Operación principal atómica (historial, deudas/créditos de unidades y borrado de gastos activos)
     const mainBatch = writeBatch(db);
@@ -341,6 +351,85 @@ export const getHistory = async (consortiumId: string) => {
     const q = query(collection(db, `consortiums/${consortiumId}/history`), orderBy('dateClosed', 'desc'), limit(50));
     const snapshot = await getDocs(q);
     return snapshot.docs.map(d => ({ ...d.data(), id: d.id } as SettlementRecord));
+};
+
+/**
+ * Renombra el período de una liquidación ya cerrada tanto en el Archivo Histórico
+ * como en las deudas de todas las unidades funcionales (operación atómica).
+ */
+export const renameSettlementPeriod = async (
+    consortiumId: string,
+    historyDocId: string,
+    oldMonth: string,
+    newMonth: string,
+    units: Unit[]
+) => {
+    const cleanNew = newMonth.trim().toLowerCase();
+    const cleanOld = oldMonth.trim().toLowerCase();
+    if (!cleanNew || cleanNew === cleanOld) return;
+
+    const historyRef = collection(db, `consortiums/${consortiumId}/history`);
+    const existingSnap = await getDocs(query(historyRef, where('month', '==', cleanNew), limit(1)));
+    if (!existingSnap.empty && existingSnap.docs[0].id !== historyDocId) {
+        throw new Error(`Ya existe otra liquidación con el período "${cleanNew}".`);
+    }
+
+    const batch = writeBatch(db);
+    batch.update(doc(db, `consortiums/${consortiumId}/history`, historyDocId), { month: cleanNew });
+
+    units.forEach(unit => {
+        const debts = unit.debts || [];
+        let changed = false;
+        const updatedDebts = debts.map(d => {
+            if ((d.period || '').trim().toLowerCase() === cleanOld) {
+                changed = true;
+                return { ...d, period: cleanNew };
+            }
+            return d;
+        });
+        if (changed) {
+            batch.update(doc(db, `consortiums/${consortiumId}/units`, unit.id), { debts: updatedDebts });
+        }
+    });
+
+    await batch.commit();
+};
+
+/**
+ * Restaura o importa una liquidación histórica completa (desde backup JSON)
+ * sin sobrescribir períodos existentes y agregando únicamente las deudas impagas seleccionadas.
+ */
+export const restoreSettlementFromBackup = async (
+    consortiumId: string,
+    record: Omit<SettlementRecord, 'id'>,
+    unitDebtsToRestore: { unitId: string; debt: DebtItem }[],
+    units: Unit[]
+) => {
+    const cleanMonth = record.month.trim().toLowerCase();
+    const historyRef = collection(db, `consortiums/${consortiumId}/history`);
+    const existingSnap = await getDocs(query(historyRef, where('month', '==', cleanMonth), limit(1)));
+    if (!existingSnap.empty) {
+        throw new Error(`Ya existe una liquidación registrada para "${cleanMonth}". Renómbrala primero antes de restaurar.`);
+    }
+
+    const batch = writeBatch(db);
+    const newHistoryRef = doc(historyRef);
+    batch.set(newHistoryRef, { ...record, id: newHistoryRef.id, month: cleanMonth });
+
+    unitDebtsToRestore.forEach(({ unitId, debt }) => {
+        const unit = units.find(u => u.id === unitId);
+        if (!unit) return;
+        const currentDebts = [...(unit.debts || [])];
+        const alreadyHasPeriod = currentDebts.some(
+            d => (d.period || '').trim().toLowerCase() === cleanMonth
+        );
+        if (!alreadyHasPeriod && debt.total > 0) {
+            currentDebts.push({ ...debt, period: cleanMonth });
+            batch.update(doc(db, `consortiums/${consortiumId}/units`, unit.id), { debts: currentDebts });
+        }
+    });
+
+    await batch.commit();
 };
 
 export const uploadPaymentReceipt = async (file: File): Promise<string> => {

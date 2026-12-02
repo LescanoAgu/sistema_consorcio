@@ -20,6 +20,7 @@ interface AccountingViewProps {
   onAddReserveTransaction: (t: Omit<ReserveTransaction, 'id'>) => Promise<void>; 
   onDeleteReserveTransaction: (id: string) => Promise<void>; 
   onRefreshReserve?: () => Promise<void>;
+  onRefreshHistoryAndUnits?: () => Promise<void>;
   onUpdateBankSettings: (newBankData: any) => void;
   onCloseMonth: (record: SettlementRecord) => Promise<void>;
 }
@@ -64,7 +65,7 @@ const AccountingView: React.FC<AccountingViewProps> = (props) => {
                   units={props.units} expenses={props.expenses} setExpenses={props.setExpenses} 
                   settings={props.settings} payments={props.payments} history={props.history}
                   consortiumId={props.consortiumId} consortiumName={props.consortiumName} onUpdateBankSettings={props.onUpdateBankSettings} onCloseMonth={props.onCloseMonth} onChangeView={handleChangeView as any} />}
-          {activeTab === 'HISTORIAL' && <HistoryView history={props.history} consortium={props.consortium} units={props.units} settings={props.settings} />}
+          {activeTab === 'HISTORIAL' && <HistoryView history={props.history} consortium={props.consortium} units={props.units} settings={props.settings} onRefreshData={props.onRefreshHistoryAndUnits} />}
           {activeTab === 'RESERVA' && <ReserveView transactions={props.reserveTransactions} consortium={props.consortium} onAddTransaction={props.onAddReserveTransaction} onDeleteTransaction={props.onDeleteReserveTransaction} onRefreshTransactions={props.onRefreshReserve} settings={props.settings} payments={props.payments} units={props.units} history={props.history} />}
       </div>
     </div>
