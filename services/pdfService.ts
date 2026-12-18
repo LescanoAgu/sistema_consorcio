@@ -1,7 +1,7 @@
 import { getLocalIsoDate, formatLocalDate } from '../utils/dateUtils';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { SettlementRecord, Unit, Consortium, Payment, ConsortiumSettings } from '../types';
+import { SettlementRecord, Unit, Consortium, Payment, ConsortiumSettings, DebtItem } from '../types';
 import { format } from 'date-fns';
 import { es } from 'date-fns/locale';
 
@@ -148,105 +148,227 @@ export const isCurrentPeriodDebt = (debtPeriod: string, settlementMonth: string)
     return false;
 };
 
-const createCouponDoc = (settlement: SettlementRecord, unit: Unit, consortium: Consortium, settings: ConsortiumSettings, allUnitsData: Unit[]) => {
-    const doc = new jsPDF();
-    const pageWidth = doc.internal.pageSize.getWidth();
-    let finalY = 20;
+export interface CouponDebtPrintSelection {
+    /** Si es false, NO se adjunta la hoja 2 de deuda (se imprime únicamente la liquidación mensual en 1 hoja). */
+    includeDebt: boolean;
+    /** Claves de los DebtItem seleccionados (generadas con getDebtSelectionKey). Si se omite con includeDebt=true, incluye todas las deudas previas. */
+    selectedDebtKeys?: string[];
+    /** Si se incluye el saldo inicial (unit.initialBalance > 0) en el anexo. Por defecto true cuando includeDebt=true. */
+    includeInitialBalance?: boolean;
+    /** Etiqueta opcional de destinatario en el anexo de Hoja 2 (ej: "Propietario", "Inquilino"). */
+    recipientLabel?: string;
+}
 
-    // Helper para normalizar el porcentaje global de todo el consorcio
-    const totalGlobalProrate = allUnitsData.reduce((sum, u) => sum + (Number(u.proratePercentage) || 0), 0) || 100;
-    const globalProrateRatio = Number(unit.proratePercentage || 0) / totalGlobalProrate;
-    const formattedPercentage = Number(unit.proratePercentage || 0).toFixed(4);
+export const getDebtSelectionKey = (debt: DebtItem, index: number): string =>
+    debt.id ? `id:${debt.id}` : `p:${debt.period || index}:${debt.baseAmount}:${index}`;
 
-    // Encabezado institucional (ocupa 0 a 34 mm)
-    const headerHeight = 34;
-    doc.setFillColor(THEME.primary[0], THEME.primary[1], THEME.primary[2]);
-    doc.rect(0, 0, pageWidth, headerHeight, 'F');
-    doc.setTextColor(255, 255, 255);
-    
-    if (consortium.image) { 
-        try { doc.addImage(consortium.image, 'JPEG', 14, 6, 22, 22); } catch (e) { } 
-        doc.setFontSize(16); 
-        doc.setFont("helvetica", "bold"); 
-        doc.text((consortium.name || "CONSORCIO").toUpperCase(), 40, 14);
-        
-        doc.setFontSize(9); 
-        doc.setFont("helvetica", "normal"); 
-        doc.text(consortium.address || "", 40, 20);
-        
-        if (consortium.cuit) {
-            doc.text(`CUIT: ${consortium.cuit}`, 40, 25);
-        }
-    } else {
-        doc.setFontSize(16); 
-        doc.setFont("helvetica", "bold"); 
-        doc.text((consortium.name || "CONSORCIO").toUpperCase(), 14, 14);
-        
-        doc.setFontSize(9); 
-        doc.setFont("helvetica", "normal"); 
-        doc.text(consortium.address || "", 14, 20);
-        
-        if (consortium.cuit) {
-            doc.text(`CUIT: ${consortium.cuit}`, 14, 25);
-        }
+interface ResolvedDebtSelection {
+    selectedPriorDebts: DebtItem[];
+    includedInitialBalance: number;
+    totalSelectedDebt: number;
+    recipientLabel: string;
+}
+
+const resolveSelectedDebts = (
+    unit: Unit,
+    settlementMonth: string,
+    debtOptions?: CouponDebtPrintSelection
+): ResolvedDebtSelection => {
+    const allPriorDebts = (unit.debts || []).filter(debt => !isCurrentPeriodDebt(debt.period, settlementMonth));
+    const rawInitialBalance = Number(unit.initialBalance || 0) > 0 ? Number(Number(unit.initialBalance).toFixed(2)) : 0;
+
+    if (debtOptions && !debtOptions.includeDebt) {
+        return {
+            selectedPriorDebts: [],
+            includedInitialBalance: 0,
+            totalSelectedDebt: 0,
+            recipientLabel: ''
+        };
     }
 
-    // Título a la derecha
-    doc.setFontSize(11); 
-    doc.setFont("helvetica", "bold"); 
-    doc.text("CUPÓN DE PAGO INDIVIDUAL", pageWidth - 14, 15, { align: 'right' });
-    
-    doc.setFontSize(10); 
-    doc.setFont("helvetica", "normal"); 
-    doc.text(`Período: ${(settlement.month || '-').toUpperCase()}`, pageWidth - 14, 23, { align: 'right' });
+    let selectedPriorDebts: DebtItem[];
+    if (debtOptions?.selectedDebtKeys) {
+        const keySet = new Set(debtOptions.selectedDebtKeys);
+        selectedPriorDebts = allPriorDebts.filter((debt, idx) => keySet.has(getDebtSelectionKey(debt, idx)));
+    } else {
+        selectedPriorDebts = allPriorDebts;
+    }
 
-    finalY = 38;
+    const includeInit = debtOptions ? debtOptions.includeInitialBalance !== false : true;
+    const includedInitialBalance = includeInit ? rawInitialBalance : 0;
 
-    // Ficha informativa de la Unidad Funcional (compacta: 20 mm)
+    let totalSelectedDebt = includedInitialBalance;
+    selectedPriorDebts.forEach(debt => {
+        totalSelectedDebt = Number((totalSelectedDebt + (debt.total || 0)).toFixed(2));
+    });
+
+    return {
+        selectedPriorDebts,
+        includedInitialBalance,
+        totalSelectedDebt,
+        recipientLabel: (debtOptions?.recipientLabel || '').trim()
+    };
+};
+
+const drawDebtAnnexSection = (
+    doc: jsPDF,
+    settlement: SettlementRecord,
+    unit: Unit,
+    consortium: Consortium,
+    settings: ConsortiumSettings,
+    monthExpensesTotal: number | null,
+    debtData: ResolvedDebtSelection
+) => {
+    const pageWidth = doc.internal.pageSize.getWidth();
+    const pageHeight = doc.internal.pageSize.getHeight();
+    const title = debtData.recipientLabel
+        ? `ANEXO DE DEUDA — ${debtData.recipientLabel.toUpperCase()}`
+        : "ANEXO: DETALLE DE DEUDA";
+
+    drawHeader(doc, consortium, title, settlement);
+
+    let anexoY = 42;
+
+    // Ficha de unidad en la hoja del anexo
     doc.setDrawColor(THEME.border[0], THEME.border[1], THEME.border[2]);
     doc.setFillColor(250, 250, 252);
-    doc.roundedRect(14, finalY, pageWidth - 28, 20, 2, 2, 'FD');
-    
-    // Unidad y Propietario
-    doc.setFontSize(13);
+    doc.roundedRect(14, anexoY, pageWidth - 28, 18, 2, 2, 'FD');
+
+    doc.setFontSize(12.5);
     doc.setTextColor(THEME.primary[0], THEME.primary[1], THEME.primary[2]);
     doc.setFont("helvetica", "bold");
-    doc.text(`Unidad: ${unit.unitNumber || '-'}`, 20, finalY + 8);
-    
+    doc.text(`Unidad: ${unit.unitNumber || '-'}`, 20, anexoY + 7.5);
+
     doc.setFontSize(9);
     doc.setFont("helvetica", "normal");
     doc.setTextColor(THEME.text[0], THEME.text[1], THEME.text[2]);
-    doc.text(`Propietario: ${unit.ownerName || 'A designar'}`, 20, finalY + 15);
+    doc.text(`Propietario: ${unit.ownerName || 'A designar'}`, 20, anexoY + 13.5);
 
-    // Sector / Complejo si existe
-    if (unit.block) {
-        doc.setFont("helvetica", "bold");
+    const itemsCount = debtData.selectedPriorDebts.length + (debtData.includedInitialBalance > 0 ? 1 : 0);
+    if (debtData.recipientLabel) {
         doc.setFontSize(8);
-        doc.setTextColor(67, 56, 202);
-        doc.text(`SECTOR: ${unit.block.toUpperCase()}`, 80, finalY + 8);
-    }
-
-    // Estado de ocupación / Fondo de Reserva
-    const participatesInReserve = unit.contributesToReserve !== false && unit.isOccupied !== false;
-    if (!participatesInReserve) {
         doc.setFont("helvetica", "bold");
-        doc.setFontSize(7.5);
         doc.setTextColor(180, 83, 9);
-        doc.text(`[DESOCUPADO / EXENTO FONDO DE RESERVA]`, 80, finalY + 15);
+        doc.text(`CORRESPONDIENTE A: ${debtData.recipientLabel.toUpperCase()}`, pageWidth - 20, anexoY + 7.5, { align: 'right' });
+        doc.setFontSize(8);
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(THEME.secondary[0], THEME.secondary[1], THEME.secondary[2]);
+        doc.text(`Períodos incluidos: ${itemsCount}`, pageWidth - 20, anexoY + 13.5, { align: 'right' });
+    } else {
+        doc.setFontSize(8);
+        doc.setFont("helvetica", "bold");
+        doc.setTextColor(THEME.secondary[0], THEME.secondary[1], THEME.secondary[2]);
+        doc.text("DETALLE DE DEUDA ACUMULADA", pageWidth - 20, anexoY + 7.5, { align: 'right' });
+        doc.setFont("helvetica", "normal");
+        doc.text(`Períodos incluidos: ${itemsCount}`, pageWidth - 20, anexoY + 13.5, { align: 'right' });
     }
 
-    // Prorrateo Base a la derecha
-    doc.setFontSize(8);
-    doc.setFont("helvetica", "normal");
-    doc.setTextColor(THEME.secondary[0], THEME.secondary[1], THEME.secondary[2]);
-    doc.text("PRORRATEO BASE", pageWidth - 20, finalY + 7.5, { align: 'right' });
-    
-    doc.setFontSize(12);
-    doc.setTextColor(THEME.primary[0], THEME.primary[1], THEME.primary[2]);
-    doc.setFont("helvetica", "bold");
-    doc.text(`${formattedPercentage}%`, pageWidth - 20, finalY + 16, { align: 'right' });
+    anexoY += 23;
 
-    finalY = 62;
+    const debtRows: any[][] = [];
+    if (debtData.includedInitialBalance > 0) {
+        debtRows.push(['Saldo Inicial / Deuda Previa', formatCurrency(debtData.includedInitialBalance), '-', formatCurrency(debtData.includedInitialBalance)]);
+    }
+    debtData.selectedPriorDebts.forEach(debt => {
+        const interestDetail = debt.interestAmount > 0 ? `${formatCurrency(debt.interestAmount)} (${debt.interestRate}%)` : '-';
+        debtRows.push([debt.period, formatCurrency(debt.baseAmount), interestDetail, formatCurrency(debt.total)]);
+    });
+    debtRows.push(['TOTAL DEUDA ACUMULADA', '', '', formatCurrency(debtData.totalSelectedDebt)]);
+
+    autoTable(doc, {
+        startY: anexoY,
+        head: [['PERÍODO / CONCEPTO', 'IMPORTE BASE', 'INTERÉS', 'SUBTOTAL']],
+        body: debtRows,
+        theme: 'plain',
+        headStyles: { fillColor: THEME.secondary, textColor: [255, 255, 255], fontStyle: 'bold', fontSize: 8.5 },
+        bodyStyles: { fontSize: 8, textColor: THEME.text, cellPadding: 2.3 },
+        columnStyles: {
+            0: { cellWidth: 70 },
+            1: { halign: 'right' },
+            2: { halign: 'center' },
+            3: { halign: 'right', fontStyle: 'bold' }
+        },
+        margin: { left: 14, right: 14 },
+        alternateRowStyles: { fillColor: THEME.stripe },
+        didParseCell: (data) => {
+            if (data.row.index === debtRows.length - 1 && data.section === 'body') {
+                data.cell.styles.fillColor = [254, 226, 226];
+                data.cell.styles.textColor = [220, 38, 38];
+                data.cell.styles.fontSize = 9.5;
+            }
+        }
+    });
+
+    // @ts-ignore
+    let footerY = doc.lastAutoTable.finalY + 6;
+    const showBank = settings.showBankDetailsOnCoupon !== false && Boolean(settings.bankCBU || settings.bankAlias || settings.bankName);
+    const neededFooter = (monthExpensesTotal !== null ? 24 : 14) + (showBank ? 16 : 0);
+
+    if (footerY + neededFooter > pageHeight - 14) {
+        doc.addPage();
+        footerY = 20;
+    }
+
+    // Caja resumen al pie de la hoja de deuda
+    if (monthExpensesTotal !== null) {
+        const combinedTotal = Number((monthExpensesTotal + debtData.totalSelectedDebt).toFixed(2));
+        doc.setDrawColor(15, 23, 42);
+        doc.setFillColor(248, 250, 252);
+        doc.roundedRect(14, footerY, pageWidth - 28, 21, 2, 2, 'FD');
+
+        doc.setFontSize(8.5);
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(THEME.text[0], THEME.text[1], THEME.text[2]);
+        doc.text(`Cuota del Período (${(settlement.month || '-').toUpperCase()}) [Hoja 1]:`, 20, footerY + 6);
+        doc.setFont("helvetica", "bold");
+        doc.text(formatCurrency(monthExpensesTotal), pageWidth - 20, footerY + 6, { align: 'right' });
+
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(220, 38, 38);
+        doc.text(`Deuda Acumulada Adjunta [Este Anexo]:`, 20, footerY + 11.5);
+        doc.setFont("helvetica", "bold");
+        doc.text(formatCurrency(debtData.totalSelectedDebt), pageWidth - 20, footerY + 11.5, { align: 'right' });
+
+        doc.setDrawColor(203, 213, 225);
+        doc.line(20, footerY + 13.5, pageWidth - 20, footerY + 13.5);
+
+        doc.setFontSize(9.5);
+        doc.setFont("helvetica", "bold");
+        doc.setTextColor(15, 23, 42);
+        doc.text(`TOTAL GENERAL (Mes + Deuda Adjunta):`, 20, footerY + 18.5);
+        doc.text(formatCurrency(combinedTotal), pageWidth - 20, footerY + 18.5, { align: 'right' });
+
+        footerY += 25;
+    }
+
+    // Referencia bancaria compacta para que el anexo sea autosuficiente si se entrega por separado
+    if (showBank) {
+        doc.setDrawColor(THEME.primary[0], THEME.primary[1], THEME.primary[2]);
+        doc.setFillColor(241, 245, 249);
+        doc.roundedRect(14, footerY, pageWidth - 28, 13, 1.5, 1.5, 'FD');
+
+        doc.setFontSize(7.5);
+        doc.setFont("helvetica", "bold");
+        doc.setTextColor(THEME.primary[0], THEME.primary[1], THEME.primary[2]);
+        doc.text("DATOS PARA TRANSFERENCIA BANCARIA", 20, footerY + 4.5);
+
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(THEME.text[0], THEME.text[1], THEME.text[2]);
+        const bankLine = `Banco: ${settings.bankName || '-'}   |   CBU: ${settings.bankCBU || '-'}   |   Alias: ${(settings.bankAlias || '-').toUpperCase()}`;
+        doc.text(bankLine, 20, footerY + 9.5, { maxWidth: pageWidth - 40 });
+    }
+};
+
+const createCouponDoc = (
+    settlement: SettlementRecord,
+    unit: Unit,
+    consortium: Consortium,
+    settings: ConsortiumSettings,
+    allUnitsData: Unit[],
+    debtOptions?: CouponDebtPrintSelection
+) => {
+    const formattedPercentage = Number(unit.proratePercentage || 0).toFixed(4);
+    const participatesInReserve = unit.contributesToReserve !== false && unit.isOccupied !== false;
 
     // --- PROCESAMIENTO Y SEPARACIÓN DE GASTOS (ORDINARIOS Y EXTRAORDINARIOS) ---
     const allExpenses = settlement.snapshotExpenses || [];
@@ -353,86 +475,12 @@ const createCouponDoc = (settlement: SettlementRecord, unit: Unit, consortium: C
         }
     });
 
-    const bodyRows: any[][] = [];
-
-    // 1. SECCIÓN GASTOS ORDINARIOS
-    if (ordinaryRows.length > 0) {
-        bodyRows.push([
-            { 
-                content: '1. GASTOS ORDINARIOS', 
-                colSpan: 4, 
-                styles: { fontStyle: 'bold', fillColor: [241, 245, 249], textColor: THEME.primary, fontSize: 8 } 
-            }
-        ]);
-        ordinaryRows.forEach(r => bodyRows.push(r));
-        bodyRows.push([
-            { content: 'SUBTOTAL EXPENSAS ORDINARIAS', colSpan: 3, styles: { fontStyle: 'bold', halign: 'right', fontSize: 8, textColor: THEME.primary } },
-            { content: formatCurrency(sumOrdinary), styles: { fontStyle: 'bold', halign: 'right', fontSize: 8, textColor: THEME.primary } }
-        ]);
-    }
-
-    // 2. SECCIÓN GASTOS EXTRAORDINARIOS
-    if (extraordinaryRows.length > 0) {
-        bodyRows.push([
-            { 
-                content: '2. GASTOS EXTRAORDINARIOS', 
-                colSpan: 4, 
-                styles: { fontStyle: 'bold', fillColor: [254, 243, 199], textColor: [180, 83, 9], fontSize: 8 } 
-            }
-        ]);
-        extraordinaryRows.forEach(r => bodyRows.push(r));
-        bodyRows.push([
-            { content: 'SUBTOTAL EXPENSAS EXTRAORDINARIAS', colSpan: 3, styles: { fontStyle: 'bold', halign: 'right', fontSize: 8, textColor: [180, 83, 9] } },
-            { content: formatCurrency(sumExtraordinary), styles: { fontStyle: 'bold', halign: 'right', fontSize: 8, textColor: [180, 83, 9] } }
-        ]);
-    }
-
-    // 3. SECCIÓN FONDO DE RESERVA (Mismo % para las unidades ocupadas sobre sus expensas ordinarias)
     let reserveContributionForUnit = 0;
-
     if (participatesInReserve && (settings.monthlyReserveContributionPercentage || 0) > 0 && sumOrdinary > 0) {
-        // El porcentaje se aplica directamente a las expensas ordinarias de la unidad ocupada
         reserveContributionForUnit = Number(((sumOrdinary * settings.monthlyReserveContributionPercentage) / 100).toFixed(2));
-
-        bodyRows.push([
-            { 
-                content: '3. FONDO DE RESERVA', 
-                colSpan: 4, 
-                styles: { fontStyle: 'bold', fillColor: [236, 253, 245], textColor: [4, 120, 87], fontSize: 8 } 
-            }
-        ]);
-        bodyRows.push([
-            `Aporte Mensual (${settings.monthlyReserveContributionPercentage}% sobre Ordinarias)`,
-            formatCurrency(sumOrdinary),
-            `${settings.monthlyReserveContributionPercentage}% directo`,
-            formatCurrency(reserveContributionForUnit)
-        ]);
-        bodyRows.push([
-            { content: 'SUBTOTAL APORTE FONDO DE RESERVA', colSpan: 3, styles: { fontStyle: 'bold', halign: 'right', fontSize: 8, textColor: [4, 120, 87] } },
-            { content: formatCurrency(reserveContributionForUnit), styles: { fontStyle: 'bold', halign: 'right', fontSize: 8, textColor: [4, 120, 87] } }
-        ]);
     }
 
-    // 4. SECCIÓN INFORMATIVA: GASTOS CUBIERTOS CON FONDO DE RESERVA (Sin cargo para propietarios)
-    if (reserveCoveredRows.length > 0) {
-        bodyRows.push([
-            { 
-                content: '4. GASTOS CUBIERTOS CON FONDO DE RESERVA (Sin cargo para propietarios)', 
-                colSpan: 4, 
-                styles: { fontStyle: 'bold', fillColor: [243, 244, 246], textColor: [71, 85, 105], fontSize: 8 } 
-            }
-        ]);
-        reserveCoveredRows.forEach(r => bodyRows.push(r));
-        bodyRows.push([
-            { content: 'SUBTOTAL GASTOS CUBIERTOS POR RESERVA', colSpan: 3, styles: { fontStyle: 'bold', halign: 'right', fontSize: 8, textColor: [71, 85, 105] } },
-            { content: formatCurrency(0), styles: { fontStyle: 'bold', halign: 'right', fontSize: 8, textColor: [71, 85, 105] } }
-        ]);
-    }
-
-    // Subtotal bruto del mes: Ordinarias + Extraordinarias + Fondo de Reserva
     const grossMonthTotal = Number((sumOrdinary + sumExtraordinary + reserveContributionForUnit).toFixed(2));
-
-    // Verificar si se aplicó Saldo a Favor (en el detalle del cierre o vista previa)
     const unitSettlementDetail = (settlement.unitDetails || []).find(d => d.unitId === unit.id);
     const creditApplied = unitSettlementDetail?.creditApplied !== undefined
         ? Number(unitSettlementDetail.creditApplied)
@@ -440,269 +488,345 @@ const createCouponDoc = (settlement: SettlementRecord, unit: Unit, consortium: C
             ? Number(Math.min(grossMonthTotal, Number(unit.creditBalance || 0)).toFixed(2))
             : 0);
 
-    if (creditApplied > 0) {
-        bodyRows.push([
-            { 
-                content: '(-) SALDO A FAVOR APLICADO (Pago a cuenta anterior)', 
-                colSpan: 3, 
-                styles: { fontStyle: 'bold', fontSize: 8.5, halign: 'right', textColor: [4, 120, 87], fillColor: [236, 253, 245] } 
-            },
-            { 
-                content: `-${formatCurrency(creditApplied)}`, 
-                styles: { fontStyle: 'bold', fontSize: 8.5, halign: 'right', textColor: [4, 120, 87], fillColor: [236, 253, 245] } 
-            }
-        ]);
-    }
-
     const monthExpensesTotal = Number(Math.max(0, grossMonthTotal - creditApplied).toFixed(2));
-
-    // Fila destacada del TOTAL A PAGAR DEL MES
-    bodyRows.push([
-        { 
-            content: 'TOTAL A PAGAR DEL MES (Ord. + Ext. + F. Reserva)', 
-            colSpan: 3, 
-            styles: { fontStyle: 'bold', fontSize: 9, halign: 'right', textColor: [255, 255, 255], fillColor: THEME.primary } 
-        },
-        { 
-            content: formatCurrency(monthExpensesTotal), 
-            styles: { fontStyle: 'bold', fontSize: 9, halign: 'right', textColor: [255, 255, 255], fillColor: THEME.primary } 
-        }
-    ]);
-
-    // Filtrar para excluir cualquier deuda que corresponda al mismo período de la liquidación actual
-    const priorDebts = (unit.debts || []).filter(debt => !isCurrentPeriodDebt(debt.period, settlement.month));
-
-    // Cálculo e inyección de Deuda Histórica Acarreada (va aparte del total del mes)
-    let totalHistoricalDebt = 0;
-    const initialBalance = unit.initialBalance || 0;
-    if (initialBalance > 0) totalHistoricalDebt = Number((totalHistoricalDebt + initialBalance).toFixed(2));
-    priorDebts.forEach(debt => {
-        totalHistoricalDebt = Number((totalHistoricalDebt + (debt.total || 0)).toFixed(2));
-    });
-
-    const finalTotalToPay = Number((monthExpensesTotal + totalHistoricalDebt).toFixed(2));
-
-    if (totalHistoricalDebt > 0) {
-        bodyRows.push([
-            { 
-                content: 'DEUDA ACARREADA / SALDO ANTERIOR (Períodos Anteriores - Ver Anexo Pág. 2)', 
-                colSpan: 3, 
-                styles: { fontStyle: 'bold', fontSize: 8.5, halign: 'right', textColor: [220, 38, 38], fillColor: [254, 226, 226] } 
-            },
-            { 
-                content: formatCurrency(totalHistoricalDebt), 
-                styles: { fontStyle: 'bold', fontSize: 8.5, halign: 'right', textColor: [220, 38, 38], fillColor: [254, 226, 226] } 
-            }
-        ]);
-
-        bodyRows.push([
-            { 
-                content: 'TOTAL GENERAL CON DEUDA (Mes Actual + Deuda Acarreada)', 
-                colSpan: 3, 
-                styles: { fontStyle: 'bold', fontSize: 9.5, halign: 'right', textColor: [255, 255, 255], fillColor: [15, 23, 42] } 
-            },
-            { 
-                content: formatCurrency(finalTotalToPay), 
-                styles: { fontStyle: 'bold', fontSize: 9.5, halign: 'right', textColor: [255, 255, 255], fillColor: [15, 23, 42] } 
-            }
-        ]);
-    }
-
-    autoTable(doc, {
-        startY: finalY, 
-        head: [['DESCRIPCIÓN DEL CONCEPTO', 'TOTAL GENERAL', 'MÉTODO / %', 'TU CUOTA']], 
-        body: bodyRows, 
-        theme: 'plain',
-        headStyles: { fillColor: THEME.secondary, textColor: [255, 255, 255], fontStyle: 'bold', fontSize: 8 },
-        bodyStyles: { fontSize: 7.5, textColor: THEME.text, cellPadding: 1.6 },
-        columnStyles: { 
-            0: { cellWidth: 80 }, 
-            1: { cellWidth: 30, halign: 'right' }, 
-            2: { cellWidth: 32, halign: 'center' }, 
-            3: { cellWidth: 40, halign: 'right', fontStyle: 'bold' } 
-        },
-        margin: { left: 14, right: 14 },
-        alternateRowStyles: { fillColor: THEME.stripe }
-    });
-
-    // @ts-ignore
-    finalY = doc.lastAutoTable.finalY + 4;
 
     const interestRate = settings.interestRate || 0;
     const interestAmountMonth = Number(((monthExpensesTotal * interestRate) / 100).toFixed(2));
     const secondDueMonth = Number((monthExpensesTotal + interestAmountMonth).toFixed(2));
-
     const vto1 = settlement.firstExpirationDate ? formatDate(settlement.firstExpirationDate) : '-';
     const vto2 = settlement.secondExpirationDate ? formatDate(settlement.secondExpirationDate) : '-';
-
-    // Cuadro de Vencimientos e Importes
-    if (totalHistoricalDebt > 0) {
-        const boxHeight = 16;
-        doc.setDrawColor(THEME.border[0], THEME.border[1], THEME.border[2]);
-        doc.setFillColor(248, 250, 252);
-        doc.roundedRect(14, finalY, pageWidth - 28, boxHeight, 1.5, 1.5, 'FD');
-
-        // Línea 1: Mes Corriente (1° y 2° Vto)
-        doc.setFontSize(8.5);
-        doc.setFont("helvetica", "bold");
-        doc.setTextColor(THEME.primary[0], THEME.primary[1], THEME.primary[2]);
-        doc.text(`1° VTO (${vto1}) [Total Mes]:`, 18, finalY + 5.5);
-        doc.setFontSize(9);
-        doc.text(`${formatCurrency(monthExpensesTotal)}`, 74, finalY + 5.5);
-
-        if (interestRate > 0) {
-            doc.setFontSize(8);
-            doc.setFont("helvetica", "bold");
-            doc.setTextColor(THEME.secondary[0], THEME.secondary[1], THEME.secondary[2]);
-            doc.text(`2° VTO (${vto2}) [+${interestRate}%]: ${formatCurrency(secondDueMonth)}`, pageWidth - 18, finalY + 5.5, { align: 'right' });
-        }
-
-        // Línea 2: Deuda acarreada y Total general con deuda
-        doc.setFontSize(8);
-        doc.setFont("helvetica", "bold");
-        doc.setTextColor(220, 38, 38);
-        doc.text(`Deuda Acarreada: ${formatCurrency(totalHistoricalDebt)}`, 18, finalY + 12);
-
-        doc.setFontSize(8.5);
-        doc.setTextColor(15, 23, 42);
-        doc.text(`TOTAL A ABONAR CON DEUDA: ${formatCurrency(finalTotalToPay)}`, pageWidth - 18, finalY + 12, { align: 'right' });
-
-        finalY += boxHeight + 4;
-    } else {
-        const boxHeight = 12;
-        doc.setDrawColor(THEME.border[0], THEME.border[1], THEME.border[2]);
-        doc.setFillColor(248, 250, 252);
-        doc.roundedRect(14, finalY, pageWidth - 28, boxHeight, 1.5, 1.5, 'FD');
-
-        doc.setFontSize(8.5);
-        doc.setFont("helvetica", "bold");
-        doc.setTextColor(THEME.primary[0], THEME.primary[1], THEME.primary[2]);
-        doc.text(`1° VTO (${vto1}):`, 20, finalY + 7.5);
-        doc.setFontSize(9.5);
-        doc.text(`${formatCurrency(monthExpensesTotal)}`, 62, finalY + 7.5);
-
-        if (interestRate > 0) {
-            doc.setFontSize(8);
-            doc.setFont("helvetica", "bold");
-            doc.setTextColor(THEME.secondary[0], THEME.secondary[1], THEME.secondary[2]);
-            doc.text(`2° VTO (${vto2}) [+${interestRate}%]:`, 110, finalY + 7.5);
-            doc.setFontSize(9);
-            doc.setTextColor(THEME.text[0], THEME.text[1], THEME.text[2]);
-            doc.text(`${formatCurrency(secondDueMonth)}`, pageWidth - 20, finalY + 7.5, { align: 'right' });
-        }
-
-        finalY += boxHeight + 4;
-    }
-
-    // Caja de Modalidad de Pago: Transferencia Bancaria vs Efectivo en Administración
     const showBank = settings.showBankDetailsOnCoupon !== false && Boolean(settings.bankCBU || settings.bankAlias || settings.bankName);
 
-    if (showBank) {
-        doc.setDrawColor(THEME.primary[0], THEME.primary[1], THEME.primary[2]);
-        doc.setFillColor(241, 245, 249);
-        doc.roundedRect(14, finalY, pageWidth - 28, 15, 1.5, 1.5, 'FD');
+    const estimatedRowsCount =
+        ordinaryRows.length + (ordinaryRows.length > 0 ? 2 : 0) +
+        extraordinaryRows.length + (extraordinaryRows.length > 0 ? 2 : 0) +
+        (reserveContributionForUnit > 0 ? 3 : 0) +
+        reserveCoveredRows.length + (reserveCoveredRows.length > 0 ? 2 : 0) +
+        (creditApplied > 0 ? 1 : 0) + 1;
 
-        doc.setFontSize(8); 
-        doc.setFont("helvetica", "bold"); 
-        doc.setTextColor(THEME.primary[0], THEME.primary[1], THEME.primary[2]);
-        doc.text("DATOS PARA TRANSFERENCIA BANCARIA", 20, finalY + 4.5);
-        
-        doc.setFontSize(7.5); 
-        doc.setFont("helvetica", "normal"); 
-        doc.setTextColor(THEME.text[0], THEME.text[1], THEME.text[2]);
-        
-        const holderPart = settings.bankHolder ? `   |   Titular: ${settings.bankHolder}` : '';
-        const cuitPart = settings.bankCuit ? `   |   CUIT: ${settings.bankCuit}` : '';
-        doc.text(`Banco: ${settings.bankName || '-'}${holderPart}${cuitPart}`, 20, finalY + 9);
-        doc.setFont("helvetica", "bold"); 
-        doc.text(`CBU: ${settings.bankCBU || '-'}   |   Alias: ${(settings.bankAlias || '-').toUpperCase()}`, 20, finalY + 13);
-        
-        finalY += 18;
-    } else {
+    const DENSITY_PRESETS = [
+        { headerH: 32, cardH: 19, cardGap: 3.5, tableGap: 3.5, headFs: 8, bodyFs: 7.5, secFs: 8, totFs: 9, pad: 1.6, vtoH: 11.5, bankH: 14.5, cashH: 9.5, boxGap: 3.5, msgFs: 7.5 },
+        { headerH: 27, cardH: 16, cardGap: 2.5, tableGap: 2.5, headFs: 7.3, bodyFs: 6.8, secFs: 7.3, totFs: 8.3, pad: 1.05, vtoH: 10, bankH: 13, cashH: 8.5, boxGap: 2.5, msgFs: 7 },
+        { headerH: 24, cardH: 14, cardGap: 2, tableGap: 2, headFs: 6.6, bodyFs: 6.1, secFs: 6.6, totFs: 7.6, pad: 0.7, vtoH: 9, bankH: 12, cashH: 8, boxGap: 2, msgFs: 6.5 },
+        { headerH: 21, cardH: 12.5, cardGap: 1.5, tableGap: 1.5, headFs: 5.9, bodyFs: 5.4, secFs: 5.9, totFs: 6.9, pad: 0.45, vtoH: 8, bankH: 11, cashH: 7.5, boxGap: 1.5, msgFs: 6 }
+    ];
+
+    const startLevel = estimatedRowsCount > 44 ? 3 : estimatedRowsCount > 32 ? 2 : estimatedRowsCount > 22 ? 1 : 0;
+
+    // --- HOJA 1: LIQUIDACIÓN INDIVIDUAL DEL MES (GARANTIZADA EN 1 SOLA HOJA) ---
+    const renderPageOne = (level: number): { doc: jsPDF; fitsOnePage: boolean } => {
+        const cfg = DENSITY_PRESETS[level];
+        const doc = new jsPDF();
+        const pageWidth = doc.internal.pageSize.getWidth();
+        const pageHeight = doc.internal.pageSize.getHeight();
+
+        // Encabezado institucional
+        doc.setFillColor(THEME.primary[0], THEME.primary[1], THEME.primary[2]);
+        doc.rect(0, 0, pageWidth, cfg.headerH, 'F');
+        doc.setTextColor(255, 255, 255);
+
+        const imgSize = Math.min(20, cfg.headerH - 8);
+        const leftX = consortium.image ? 14 + imgSize + 4 : 14;
+        if (consortium.image) {
+            try { doc.addImage(consortium.image, 'JPEG', 14, (cfg.headerH - imgSize) / 2, imgSize, imgSize); } catch (e) { }
+        }
+
+        const nameStr = (consortium.name || "CONSORCIO").toUpperCase();
+        const baseNameFs = level >= 2 ? 13 : 15.5;
+        const nameFs = nameStr.length > 26 ? baseNameFs - 2 : baseNameFs;
+        doc.setFontSize(nameFs);
+        doc.setFont("helvetica", "bold");
+        doc.text(nameStr, leftX, cfg.headerH * 0.40, { maxWidth: pageWidth - leftX - 68 });
+
+        doc.setFontSize(level >= 2 ? 7.8 : 8.8);
+        doc.setFont("helvetica", "normal");
+        doc.text(consortium.address || "", leftX, cfg.headerH * 0.62, { maxWidth: pageWidth - leftX - 68 });
+        if (consortium.cuit) {
+            doc.text(`CUIT: ${consortium.cuit}`, leftX, cfg.headerH * 0.82);
+        }
+
+        doc.setFontSize(level >= 2 ? 9.5 : 11);
+        doc.setFont("helvetica", "bold");
+        doc.text("CUPÓN DE PAGO INDIVIDUAL", pageWidth - 14, cfg.headerH * 0.44, { align: 'right' });
+
+        doc.setFontSize(level >= 2 ? 8.5 : 9.8);
+        doc.setFont("helvetica", "normal");
+        doc.text(`Período: ${(settlement.month || '-').toUpperCase()}`, pageWidth - 14, cfg.headerH * 0.72, { align: 'right' });
+
+        let y = cfg.headerH + cfg.cardGap;
+
+        // Ficha de Unidad Funcional
         doc.setDrawColor(THEME.border[0], THEME.border[1], THEME.border[2]);
-        doc.setFillColor(248, 250, 252);
-        doc.roundedRect(14, finalY, pageWidth - 28, 10, 1.5, 1.5, 'FD');
+        doc.setFillColor(250, 250, 252);
+        doc.roundedRect(14, y, pageWidth - 28, cfg.cardH, 2, 2, 'FD');
 
-        doc.setFontSize(8);
-        doc.setFont("helvetica", "bold");
-        doc.setTextColor(THEME.secondary[0], THEME.secondary[1], THEME.secondary[2]);
-        doc.text("MODALIDAD DE PAGO: En efectivo en Administración del Consorcio", 20, finalY + 6.5);
-
-        finalY += 13;
-    }
-
-    // Pie de página con aviso si existe
-    if (settlement.couponMessage) {
-        doc.setFontSize(7.5); 
-        doc.setFont("helvetica", "italic"); 
-        doc.setTextColor(THEME.secondary[0], THEME.secondary[1], THEME.secondary[2]);
-        doc.text(`Aviso: ${settlement.couponMessage}`, 14, finalY + 2, { maxWidth: pageWidth - 28 });
-    }
-
-    // --- PÁGINA 2: ANEXO DE DEUDA HISTÓRICA (Solo si tiene deuda acumulada) ---
-    if (totalHistoricalDebt > 0) {
-        doc.addPage();
-        drawHeader(doc, consortium, "ANEXO: DETALLE DE DEUDA", settlement);
-        
-        let anexoY = 44;
-        doc.setFontSize(13);
+        doc.setFontSize(level >= 2 ? 10.5 : 12.5);
         doc.setTextColor(THEME.primary[0], THEME.primary[1], THEME.primary[2]);
         doc.setFont("helvetica", "bold");
-        doc.text(`Unidad: ${unit.unitNumber || '-'}`, 14, anexoY);
-        
-        doc.setFontSize(9.5);
+        doc.text(`Unidad: ${unit.unitNumber || '-'}`, 20, y + cfg.cardH * 0.42);
+
+        doc.setFontSize(level >= 2 ? 7.8 : 9);
         doc.setFont("helvetica", "normal");
         doc.setTextColor(THEME.text[0], THEME.text[1], THEME.text[2]);
-        doc.text(`Propietario: ${unit.ownerName || 'A designar'}`, 14, anexoY + 6);
+        doc.text(`Propietario: ${unit.ownerName || 'A designar'}`, 20, y + cfg.cardH * 0.78);
 
-        anexoY += 12;
-        const debtRows: any[][] = [];
-        
-        if (initialBalance > 0) {
-            debtRows.push(['Saldo Inicial / Deuda Previa', formatCurrency(initialBalance), '-', formatCurrency(initialBalance)]);
+        if (unit.block) {
+            doc.setFont("helvetica", "bold");
+            doc.setFontSize(level >= 2 ? 7 : 8);
+            doc.setTextColor(67, 56, 202);
+            doc.text(`SECTOR: ${unit.block.toUpperCase()}`, 80, y + cfg.cardH * 0.42);
         }
-        priorDebts.forEach(debt => {
-            const interestDetail = debt.interestAmount > 0 ? `${formatCurrency(debt.interestAmount)} (${debt.interestRate}%)` : '-';
-            debtRows.push([debt.period, formatCurrency(debt.baseAmount), interestDetail, formatCurrency(debt.total)]);
-        });
-        debtRows.push(['TOTAL DEUDA ACUMULADA', '', '', formatCurrency(totalHistoricalDebt)]);
+
+        if (!participatesInReserve) {
+            doc.setFont("helvetica", "bold");
+            doc.setFontSize(level >= 2 ? 6.8 : 7.5);
+            doc.setTextColor(180, 83, 9);
+            doc.text(`[DESOCUPADO / EXENTO FONDO DE RESERVA]`, 80, y + cfg.cardH * 0.78);
+        }
+
+        doc.setFontSize(level >= 2 ? 7 : 8);
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(THEME.secondary[0], THEME.secondary[1], THEME.secondary[2]);
+        doc.text("PRORRATEO BASE", pageWidth - 20, y + cfg.cardH * 0.38, { align: 'right' });
+
+        doc.setFontSize(level >= 2 ? 10 : 12);
+        doc.setTextColor(THEME.primary[0], THEME.primary[1], THEME.primary[2]);
+        doc.setFont("helvetica", "bold");
+        doc.text(`${formattedPercentage}%`, pageWidth - 20, y + cfg.cardH * 0.80, { align: 'right' });
+
+        y += cfg.cardH + cfg.tableGap;
+
+        // Filas de la liquidación mensual (SIN deuda acarreada: la deuda va en Hoja 2 separada si el admin la adjunta)
+        const bodyRows: any[][] = [];
+
+        if (ordinaryRows.length > 0) {
+            bodyRows.push([
+                { content: '1. GASTOS ORDINARIOS', colSpan: 4, styles: { fontStyle: 'bold', fillColor: [241, 245, 249], textColor: THEME.primary, fontSize: cfg.secFs } }
+            ]);
+            ordinaryRows.forEach(r => bodyRows.push(r));
+            bodyRows.push([
+                { content: 'SUBTOTAL EXPENSAS ORDINARIAS', colSpan: 3, styles: { fontStyle: 'bold', halign: 'right', fontSize: cfg.secFs, textColor: THEME.primary } },
+                { content: formatCurrency(sumOrdinary), styles: { fontStyle: 'bold', halign: 'right', fontSize: cfg.secFs, textColor: THEME.primary } }
+            ]);
+        }
+
+        if (extraordinaryRows.length > 0) {
+            bodyRows.push([
+                { content: '2. GASTOS EXTRAORDINARIOS', colSpan: 4, styles: { fontStyle: 'bold', fillColor: [254, 243, 199], textColor: [180, 83, 9], fontSize: cfg.secFs } }
+            ]);
+            extraordinaryRows.forEach(r => bodyRows.push(r));
+            bodyRows.push([
+                { content: 'SUBTOTAL EXPENSAS EXTRAORDINARIAS', colSpan: 3, styles: { fontStyle: 'bold', halign: 'right', fontSize: cfg.secFs, textColor: [180, 83, 9] } },
+                { content: formatCurrency(sumExtraordinary), styles: { fontStyle: 'bold', halign: 'right', fontSize: cfg.secFs, textColor: [180, 83, 9] } }
+            ]);
+        }
+
+        if (reserveContributionForUnit > 0) {
+            bodyRows.push([
+                { content: '3. FONDO DE RESERVA', colSpan: 4, styles: { fontStyle: 'bold', fillColor: [236, 253, 245], textColor: [4, 120, 87], fontSize: cfg.secFs } }
+            ]);
+            bodyRows.push([
+                `Aporte Mensual (${settings.monthlyReserveContributionPercentage}% sobre Ordinarias)`,
+                formatCurrency(sumOrdinary),
+                `${settings.monthlyReserveContributionPercentage}% directo`,
+                formatCurrency(reserveContributionForUnit)
+            ]);
+            bodyRows.push([
+                { content: 'SUBTOTAL APORTE FONDO DE RESERVA', colSpan: 3, styles: { fontStyle: 'bold', halign: 'right', fontSize: cfg.secFs, textColor: [4, 120, 87] } },
+                { content: formatCurrency(reserveContributionForUnit), styles: { fontStyle: 'bold', halign: 'right', fontSize: cfg.secFs, textColor: [4, 120, 87] } }
+            ]);
+        }
+
+        if (reserveCoveredRows.length > 0) {
+            bodyRows.push([
+                { content: '4. GASTOS CUBIERTOS CON FONDO DE RESERVA (Sin cargo para propietarios)', colSpan: 4, styles: { fontStyle: 'bold', fillColor: [243, 244, 246], textColor: [71, 85, 105], fontSize: cfg.secFs } }
+            ]);
+            reserveCoveredRows.forEach(r => bodyRows.push(r));
+            bodyRows.push([
+                { content: 'SUBTOTAL GASTOS CUBIERTOS POR RESERVA', colSpan: 3, styles: { fontStyle: 'bold', halign: 'right', fontSize: cfg.secFs, textColor: [71, 85, 105] } },
+                { content: formatCurrency(0), styles: { fontStyle: 'bold', halign: 'right', fontSize: cfg.secFs, textColor: [71, 85, 105] } }
+            ]);
+        }
+
+        if (creditApplied > 0) {
+            bodyRows.push([
+                { content: '(-) SALDO A FAVOR APLICADO (Pago a cuenta anterior)', colSpan: 3, styles: { fontStyle: 'bold', fontSize: cfg.secFs, halign: 'right', textColor: [4, 120, 87], fillColor: [236, 253, 245] } },
+                { content: `-${formatCurrency(creditApplied)}`, styles: { fontStyle: 'bold', fontSize: cfg.secFs, halign: 'right', textColor: [4, 120, 87], fillColor: [236, 253, 245] } }
+            ]);
+        }
+
+        bodyRows.push([
+            { content: 'TOTAL A PAGAR DEL MES (Ord. + Ext. + F. Reserva)', colSpan: 3, styles: { fontStyle: 'bold', fontSize: cfg.totFs, halign: 'right', textColor: [255, 255, 255], fillColor: THEME.primary } },
+            { content: formatCurrency(monthExpensesTotal), styles: { fontStyle: 'bold', fontSize: cfg.totFs, halign: 'right', textColor: [255, 255, 255], fillColor: THEME.primary } }
+        ]);
 
         autoTable(doc, {
-            startY: anexoY,
-            head: [['PERÍODO / CONCEPTO', 'IMPORTE BASE', 'INTERÉS', 'SUBTOTAL']],
-            body: debtRows,
+            startY: y,
+            head: [['DESCRIPCIÓN DEL CONCEPTO', 'TOTAL GENERAL', 'MÉTODO / %', 'TU CUOTA']],
+            body: bodyRows,
             theme: 'plain',
-            headStyles: { fillColor: THEME.secondary, textColor: [255,255,255], fontStyle: 'bold', fontSize: 8.5 },
-            bodyStyles: { fontSize: 8, textColor: THEME.text, cellPadding: 2.5 },
-            columnStyles: { 
-                0: { cellWidth: 70 }, 
-                1: { halign: 'right' }, 
-                2: { halign: 'center' }, 
-                3: { halign: 'right', fontStyle: 'bold' } 
+            headStyles: { fillColor: THEME.secondary, textColor: [255, 255, 255], fontStyle: 'bold', fontSize: cfg.headFs, cellPadding: cfg.pad },
+            bodyStyles: { fontSize: cfg.bodyFs, textColor: THEME.text, cellPadding: cfg.pad },
+            columnStyles: {
+                0: { cellWidth: 80 },
+                1: { cellWidth: 30, halign: 'right' },
+                2: { cellWidth: 32, halign: 'center' },
+                3: { cellWidth: 40, halign: 'right', fontStyle: 'bold' }
             },
-            alternateRowStyles: { fillColor: THEME.stripe },
-            didParseCell: (data) => {
-                if (data.row.index === debtRows.length - 1 && data.section === 'body') {
-                    data.cell.styles.fillColor = [254, 226, 226];
-                    data.cell.styles.textColor = [220, 38, 38];
-                    data.cell.styles.fontSize = 9.5;
-                }
-            }
+            margin: { left: 14, right: 14, bottom: 12 },
+            alternateRowStyles: { fillColor: THEME.stripe }
         });
+
+        // @ts-ignore
+        let footerY = doc.lastAutoTable.finalY + cfg.boxGap;
+
+        // Calcular altura necesaria para vencimientos + datos bancarios + aviso
+        doc.setFontSize(cfg.msgFs);
+        const msgLines = settlement.couponMessage
+            ? doc.splitTextToSize(`Aviso: ${settlement.couponMessage}`, pageWidth - 28)
+            : [];
+        const msgHeight = msgLines.length > 0 ? msgLines.length * (cfg.msgFs * 0.45) + 3 : 0;
+        const payBoxH = showBank ? cfg.bankH : cfg.cashH;
+        const neededHeight = cfg.vtoH + cfg.boxGap + payBoxH + msgHeight;
+
+        const fitsOnePage = doc.getNumberOfPages() === 1 && footerY + neededHeight <= pageHeight - 11;
+
+        // Si en el último nivel todavía quedara muy justo, compactamos los bloques del pie al espacio disponible en Página 1
+        if (doc.getNumberOfPages() === 1 && !fitsOnePage && level === DENSITY_PRESETS.length - 1) {
+            footerY = Math.min(footerY, pageHeight - 11 - neededHeight);
+        }
+
+        // Cuadro de Vencimientos (Exclusivo de la cuota del mes)
+        doc.setDrawColor(THEME.border[0], THEME.border[1], THEME.border[2]);
+        doc.setFillColor(248, 250, 252);
+        doc.roundedRect(14, footerY, pageWidth - 28, cfg.vtoH, 1.5, 1.5, 'FD');
+
+        doc.setFontSize(level >= 2 ? 7.8 : 8.5);
+        doc.setFont("helvetica", "bold");
+        doc.setTextColor(THEME.primary[0], THEME.primary[1], THEME.primary[2]);
+        doc.text(`1° VTO (${vto1}):`, 20, footerY + cfg.vtoH * 0.64);
+        doc.setFontSize(level >= 2 ? 8.5 : 9.5);
+        doc.text(`${formatCurrency(monthExpensesTotal)}`, 60, footerY + cfg.vtoH * 0.64);
+
+        if (interestRate > 0) {
+            doc.setFontSize(level >= 2 ? 7.5 : 8);
+            doc.setFont("helvetica", "bold");
+            doc.setTextColor(THEME.secondary[0], THEME.secondary[1], THEME.secondary[2]);
+            doc.text(`2° VTO (${vto2}) [+${interestRate}%]: ${formatCurrency(secondDueMonth)}`, pageWidth - 20, footerY + cfg.vtoH * 0.64, { align: 'right' });
+        }
+
+        footerY += cfg.vtoH + cfg.boxGap;
+
+        // Caja de Modalidad de Pago
+        if (showBank) {
+            doc.setDrawColor(THEME.primary[0], THEME.primary[1], THEME.primary[2]);
+            doc.setFillColor(241, 245, 249);
+            doc.roundedRect(14, footerY, pageWidth - 28, cfg.bankH, 1.5, 1.5, 'FD');
+
+            doc.setFontSize(level >= 2 ? 7 : 8);
+            doc.setFont("helvetica", "bold");
+            doc.setTextColor(THEME.primary[0], THEME.primary[1], THEME.primary[2]);
+            doc.text("DATOS PARA TRANSFERENCIA BANCARIA", 20, footerY + cfg.bankH * 0.30);
+
+            doc.setFontSize(level >= 2 ? 6.8 : 7.5);
+            doc.setFont("helvetica", "normal");
+            doc.setTextColor(THEME.text[0], THEME.text[1], THEME.text[2]);
+            const holderPart = settings.bankHolder ? `   |   Titular: ${settings.bankHolder}` : '';
+            const cuitPart = settings.bankCuit ? `   |   CUIT: ${settings.bankCuit}` : '';
+            doc.text(`Banco: ${settings.bankName || '-'}${holderPart}${cuitPart}`, 20, footerY + cfg.bankH * 0.60);
+            doc.setFont("helvetica", "bold");
+            doc.text(`CBU: ${settings.bankCBU || '-'}   |   Alias: ${(settings.bankAlias || '-').toUpperCase()}`, 20, footerY + cfg.bankH * 0.88);
+
+            footerY += cfg.bankH + 2;
+        } else {
+            doc.setDrawColor(THEME.border[0], THEME.border[1], THEME.border[2]);
+            doc.setFillColor(248, 250, 252);
+            doc.roundedRect(14, footerY, pageWidth - 28, cfg.cashH, 1.5, 1.5, 'FD');
+
+            doc.setFontSize(level >= 2 ? 7.2 : 8);
+            doc.setFont("helvetica", "bold");
+            doc.setTextColor(THEME.secondary[0], THEME.secondary[1], THEME.secondary[2]);
+            doc.text("MODALIDAD DE PAGO: En efectivo en Administración del Consorcio", 20, footerY + cfg.cashH * 0.64);
+
+            footerY += cfg.cashH + 2;
+        }
+
+        if (msgLines.length > 0) {
+            doc.setFontSize(cfg.msgFs);
+            doc.setFont("helvetica", "italic");
+            doc.setTextColor(THEME.secondary[0], THEME.secondary[1], THEME.secondary[2]);
+            doc.text(msgLines, 14, footerY + 2);
+        }
+
+        return { doc, fitsOnePage };
+    };
+
+    let finalDoc: jsPDF | null = null;
+    for (let lvl = startLevel; lvl < DENSITY_PRESETS.length; lvl++) {
+        const attempt = renderPageOne(lvl);
+        finalDoc = attempt.doc;
+        if (attempt.fitsOnePage) break;
+    }
+
+    const doc = finalDoc!;
+
+    // --- HOJA 2 (SEPARADA): ANEXO DE DEUDA ACUMULADA (Solo si el administrador eligió adjuntarla) ---
+    const debtSelection = resolveSelectedDebts(unit, settlement.month, debtOptions);
+    if (debtSelection.totalSelectedDebt > 0) {
+        doc.addPage();
+        drawDebtAnnexSection(doc, settlement, unit, consortium, settings, monthExpensesTotal, debtSelection);
     }
 
     addPageNumbers(doc);
     return doc;
 };
 
-export const generateIndividualCouponPDF = (settlement: SettlementRecord, unit: Unit, consortium: Consortium, settings: ConsortiumSettings, allUnitsData: Unit[]) => {
-    const doc = createCouponDoc(settlement, unit, consortium, settings, allUnitsData);
+export const generateIndividualCouponPDF = (
+    settlement: SettlementRecord,
+    unit: Unit,
+    consortium: Consortium,
+    settings: ConsortiumSettings,
+    allUnitsData: Unit[],
+    debtOptions?: CouponDebtPrintSelection
+) => {
+    const doc = createCouponDoc(settlement, unit, consortium, settings, allUnitsData, debtOptions);
     const safeUnit = (unit.unitNumber || '00').replace(/[^a-z0-9]/gi, '_');
-    doc.save(`CUPON_DE_PAGO_${safeUnit}.pdf`);
+    const safeLabel = debtOptions?.includeDebt && debtOptions?.recipientLabel
+        ? `_${debtOptions.recipientLabel.replace(/[^a-z0-9]/gi, '_').toUpperCase()}`
+        : '';
+    doc.save(`CUPON_DE_PAGO_${safeUnit}${safeLabel}.pdf`);
 };
 
-export const generateCouponBase64 = (settlement: SettlementRecord, unit: Unit, consortium: Consortium, settings: ConsortiumSettings, allUnitsData: Unit[]): string => {
-    const doc = createCouponDoc(settlement, unit, consortium, settings, allUnitsData);
+export const generateStandaloneDebtAnnexPDF = (
+    settlement: SettlementRecord,
+    unit: Unit,
+    consortium: Consortium,
+    settings: ConsortiumSettings,
+    debtOptions: CouponDebtPrintSelection
+) => {
+    const debtSelection = resolveSelectedDebts(unit, settlement.month, { ...debtOptions, includeDebt: true });
+    if (debtSelection.totalSelectedDebt <= 0) return;
+
+    const doc = new jsPDF();
+    drawDebtAnnexSection(doc, settlement, unit, consortium, settings, null, debtSelection);
+    addPageNumbers(doc);
+
+    const safeUnit = (unit.unitNumber || '00').replace(/[^a-z0-9]/gi, '_');
+    const safeLabel = debtSelection.recipientLabel
+        ? `_${debtSelection.recipientLabel.replace(/[^a-z0-9]/gi, '_').toUpperCase()}`
+        : '';
+    doc.save(`ANEXO_DEUDA_${safeUnit}${safeLabel}.pdf`);
+};
+
+export const generateCouponBase64 = (
+    settlement: SettlementRecord,
+    unit: Unit,
+    consortium: Consortium,
+    settings: ConsortiumSettings,
+    allUnitsData: Unit[],
+    debtOptions?: CouponDebtPrintSelection
+): string => {
+    const doc = createCouponDoc(settlement, unit, consortium, settings, allUnitsData, debtOptions);
     return doc.output('datauristring').split(',')[1]; 
 };
 

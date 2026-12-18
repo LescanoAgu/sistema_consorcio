@@ -1,8 +1,19 @@
 import { formatLocalDate } from '../utils/dateUtils';
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { SettlementRecord, Unit, ConsortiumSettings, Consortium } from '../types';
-import { ChevronDown, ChevronRight, Calendar, Download, User, FolderArchive, FileText } from 'lucide-react';
-import { generateSettlementPDF, generateIndividualCouponPDF } from '../services/pdfService';
+import { ChevronDown, ChevronRight, Calendar, Download, User, FolderArchive, FileText, Printer, X, Loader2, CheckCircle2 } from 'lucide-react';
+import {
+  generateSettlementPDF,
+  generateIndividualCouponPDF,
+  generateStandaloneDebtAnnexPDF,
+  isCurrentPeriodDebt,
+  CouponDebtPrintSelection
+} from '../services/pdfService';
+import CouponDebtSelector, {
+  DebtorUnitPrintItem,
+  UnitDebtSelectionMap,
+  buildInitialDebtSelections
+} from './CouponDebtSelector';
 
 interface HistoryViewProps {
   history: SettlementRecord[];
@@ -15,7 +26,23 @@ const HistoryView: React.FC<HistoryViewProps> = ({ history, consortium, units, s
   const [expandedId, setExpandedId] = useState<string | null>(null);
   
   // Por defecto, dejamos abierto el año en el que estamos actualmente
-  const [expandedYears, setExpandedYears] = useState<string[]>([new Date().getFullYear().toString()]); 
+  const [expandedYears, setExpandedYears] = useState<string[]>([new Date().getFullYear().toString()]);
+
+  // Modal de impresión selectiva de paquete (elegir a quién imprimir Hoja 2 de deuda y qué períodos)
+  const [packageRecord, setPackageRecord] = useState<SettlementRecord | null>(null);
+  const [packageSelections, setPackageSelections] = useState<UnitDebtSelectionMap>({});
+  const [includeGeneralPdf, setIncludeGeneralPdf] = useState<boolean>(true);
+  const [packageProgress, setPackageProgress] = useState<{ active: boolean; completed: number; total: number; currentUnit?: string }>({
+      active: false,
+      completed: 0,
+      total: 0
+  });
+
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+      isMountedRef.current = true;
+      return () => { isMountedRef.current = false; };
+  }, []);
 
   // --- MOTOR DE ORDENAMIENTO Y AGRUPACIÓN POR AÑO ---
   const { groupedByYear, years } = useMemo(() => {
@@ -57,25 +84,106 @@ const HistoryView: React.FC<HistoryViewProps> = ({ history, consortium, units, s
       }
   };
 
-  const handleDownloadAllCoupons = (e: React.MouseEvent, record: SettlementRecord) => {
+  const packageDebtorItems: DebtorUnitPrintItem[] = useMemo(() => {
+      if (!packageRecord) return [];
+      const items: DebtorUnitPrintItem[] = [];
+      (packageRecord.unitDetails || []).forEach(detail => {
+          const unit = units.find(u => u.id === detail.unitId);
+          if (!unit) return;
+          const priorDebts = (unit.debts || []).filter(d => !isCurrentPeriodDebt(d.period, packageRecord.month));
+          const initialBal = Number(unit.initialBalance || 0) > 0 ? Number(Number(unit.initialBalance).toFixed(2)) : 0;
+          const priorSum = priorDebts.reduce((acc, d) => Number((acc + (d.total || 0)).toFixed(2)), 0);
+          const priorDebtTotal = Number((priorSum + initialBal).toFixed(2));
+          if (priorDebtTotal > 0) {
+              items.push({
+                  unitId: unit.id,
+                  unitNumber: unit.unitNumber,
+                  owner: unit.ownerName,
+                  monthQuota: detail.totalToPay,
+                  priorDebts,
+                  initialBalance: initialBal,
+                  priorDebtTotal
+              });
+          }
+      });
+      return items.sort((a, b) => a.unitNumber.localeCompare(b.unitNumber, undefined, { numeric: true }));
+  }, [packageRecord, units]);
+
+  const handleOpenPackageModal = (e: React.MouseEvent, record: SettlementRecord) => {
       e.stopPropagation();
-      if (!confirm(`¿Descargar liquidación general y ${record.unitDetails?.length || 0} cupones individuales?`)) return;
-      
-      generateSettlementPDF(record, consortium, units);
-      
-      if (record.unitDetails) {
-          let delay = 500;
-          record.unitDetails.forEach(detail => {
-              if (detail.totalToPay > 0) {
-                  setTimeout(() => {
-                      const unit = units.find(u => u.id === detail.unitId);
-                      if (unit) {
-                          generateIndividualCouponPDF(record, unit, consortium, settings, units);
-                      }
-                  }, delay);
-                  delay += 500;
+      const items: DebtorUnitPrintItem[] = [];
+      (record.unitDetails || []).forEach(detail => {
+          const unit = units.find(u => u.id === detail.unitId);
+          if (!unit) return;
+          const priorDebts = (unit.debts || []).filter(d => !isCurrentPeriodDebt(d.period, record.month));
+          const initialBal = Number(unit.initialBalance || 0) > 0 ? Number(Number(unit.initialBalance).toFixed(2)) : 0;
+          const priorSum = priorDebts.reduce((acc, d) => Number((acc + (d.total || 0)).toFixed(2)), 0);
+          const priorDebtTotal = Number((priorSum + initialBal).toFixed(2));
+          if (priorDebtTotal > 0) {
+              items.push({
+                  unitId: unit.id,
+                  unitNumber: unit.unitNumber,
+                  owner: unit.ownerName,
+                  monthQuota: detail.totalToPay,
+                  priorDebts,
+                  initialBalance: initialBal,
+                  priorDebtTotal
+              });
+          }
+      });
+      setPackageRecord(record);
+      setPackageSelections(buildInitialDebtSelections(items, true));
+      setIncludeGeneralPdf(true);
+      setPackageProgress({ active: false, completed: 0, total: 0 });
+  };
+
+  const handleConfirmPackageDownload = async () => {
+      if (!packageRecord) return;
+      const detailsToPrint = (packageRecord.unitDetails || []).filter(d => {
+          const u = units.find(unit => unit.id === d.unitId);
+          if (!u) return false;
+          const sel = packageSelections[d.unitId];
+          return d.totalToPay > 0 || Boolean(sel?.includeDebt);
+      });
+
+      const totalSteps = detailsToPrint.length + (includeGeneralPdf ? 1 : 0);
+      if (isMountedRef.current) {
+          setPackageProgress({ active: true, completed: 0, total: totalSteps, currentUnit: includeGeneralPdf ? 'Expensa Global' : '' });
+      }
+
+      let done = 0;
+      if (includeGeneralPdf) {
+          generateSettlementPDF(packageRecord, consortium, units);
+          done++;
+          if (isMountedRef.current) {
+              setPackageProgress({ active: true, completed: done, total: totalSteps, currentUnit: 'Expensa Global' });
+          }
+          if (detailsToPrint.length > 0) {
+              await new Promise(resolve => setTimeout(resolve, 450));
+          }
+      }
+
+      for (let i = 0; i < detailsToPrint.length; i++) {
+          const detail = detailsToPrint[i];
+          const unit = units.find(u => u.id === detail.unitId);
+          if (unit) {
+              if (isMountedRef.current) {
+                  setPackageProgress({ active: true, completed: done, total: totalSteps, currentUnit: `UF ${unit.unitNumber}` });
               }
-          });
+              const debtOpt: CouponDebtPrintSelection = packageSelections[detail.unitId] || { includeDebt: false };
+              generateIndividualCouponPDF(packageRecord, unit, consortium, settings, units, debtOpt);
+              done++;
+              if (isMountedRef.current) {
+                  setPackageProgress({ active: true, completed: done, total: totalSteps, currentUnit: `UF ${unit.unitNumber}` });
+              }
+              if (i < detailsToPrint.length - 1) {
+                  await new Promise(resolve => setTimeout(resolve, 450));
+              }
+          }
+      }
+
+      if (isMountedRef.current) {
+          setPackageProgress(prev => ({ ...prev, active: false }));
       }
   };
 
@@ -144,9 +252,9 @@ const HistoryView: React.FC<HistoryViewProps> = ({ history, consortium, units, s
                                         <p className="font-black text-slate-700">${record.totalExpenses.toLocaleString('es-AR', {minimumFractionDigits: 2})}</p>
                                     </div>
                                     <button 
-                                        onClick={(e) => handleDownloadAllCoupons(e, record)}
+                                        onClick={(e) => handleOpenPackageModal(e, record)}
                                         className="flex items-center gap-2 px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-bold hover:bg-indigo-700 transition-colors shadow-sm"
-                                        title="Descargar Paquete Completo"
+                                        title="Configurar deudas y descargar paquete de cupones"
                                     >
                                         <Download className="w-4 h-4" /> Paquete
                                     </button>
@@ -197,6 +305,128 @@ const HistoryView: React.FC<HistoryViewProps> = ({ history, consortium, units, s
           </div>
         ))}
       </div>
+
+      {/* MODAL DE IMPRESIÓN DE PAQUETE CON SELECCIÓN DE DEUDAS */}
+      {packageRecord && (
+        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
+          <div className="bg-white rounded-2xl max-w-4xl w-full p-6 shadow-2xl border border-slate-200 flex flex-col max-h-[92vh]">
+            <div className="flex items-start justify-between gap-4 pb-4 border-b border-slate-100">
+              <div className="flex items-center gap-3">
+                <div className="p-3 bg-indigo-100 text-indigo-700 rounded-xl">
+                  <Printer className="w-6 h-6" />
+                </div>
+                <div>
+                  <h3 className="text-xl font-black text-slate-800">
+                    Imprimir Paquete — {packageRecord.month.toUpperCase()}
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Cada liquidación se genera en 1 hoja. Elegí a quiénes adjuntar el Anexo de Deuda en Hoja 2 separada (y qué períodos incluir).
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={packageProgress.active}
+                onClick={() => setPackageRecord(null)}
+                className="p-2 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-100 transition-colors disabled:opacity-50"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="my-4 overflow-y-auto flex-1 pr-1 space-y-4">
+              {packageProgress.total > 0 && (
+                <div className={`p-3.5 rounded-xl border ${packageProgress.active ? 'bg-indigo-50 border-indigo-200' : 'bg-emerald-50 border-emerald-200'}`}>
+                  <div className="flex items-center gap-2.5 text-xs font-bold">
+                    {packageProgress.active ? (
+                      <>
+                        <Loader2 className="w-4 h-4 text-indigo-600 animate-spin" />
+                        <span className="text-indigo-900">
+                          Descargando archivos ({packageProgress.completed} de {packageProgress.total}) — {packageProgress.currentUnit}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                        <span className="text-emerald-900">
+                          ¡Descarga finalizada! ({packageProgress.completed} archivos PDF generados)
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <div className="w-full h-2 bg-white/80 rounded-full overflow-hidden mt-2 border border-slate-200/70">
+                    <div
+                      className={`h-full transition-all duration-300 ${packageProgress.active ? 'bg-indigo-600' : 'bg-emerald-500'}`}
+                      style={{ width: `${Math.round((packageProgress.completed / packageProgress.total) * 100)}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <label className="flex items-center gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-xl cursor-pointer text-xs">
+                <input
+                  type="checkbox"
+                  checked={includeGeneralPdf}
+                  onChange={e => setIncludeGeneralPdf(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <span className="font-bold text-slate-700">
+                  Incluir Liquidación General del Consorcio (PDF Global)
+                </span>
+              </label>
+
+              <CouponDebtSelector
+                debtorUnits={packageDebtorItems}
+                totalUnitsCount={packageRecord.unitDetails?.length || units.length}
+                selections={packageSelections}
+                onChangeSelections={setPackageSelections}
+                showUnitDownloadActions={true}
+                onDownloadUnitCoupon={(unitId, sel) => {
+                  const u = units.find(unit => unit.id === unitId);
+                  if (u) {
+                    generateIndividualCouponPDF(packageRecord, u, consortium, settings, units, sel);
+                  }
+                }}
+                onDownloadUnitAnnexOnly={(unitId, sel) => {
+                  const u = units.find(unit => unit.id === unitId);
+                  if (u) {
+                    generateStandaloneDebtAnnexPDF(packageRecord, u, consortium, settings, sel);
+                  }
+                }}
+              />
+            </div>
+
+            <div className="pt-4 border-t border-slate-100 flex items-center justify-end gap-3">
+              <button
+                type="button"
+                disabled={packageProgress.active}
+                onClick={() => setPackageRecord(null)}
+                className="px-5 py-2.5 text-slate-600 font-bold hover:bg-slate-100 rounded-xl transition-colors text-xs disabled:opacity-50"
+              >
+                Cerrar
+              </button>
+              <button
+                type="button"
+                disabled={packageProgress.active}
+                onClick={handleConfirmPackageDownload}
+                className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-md transition-all flex items-center gap-2 text-xs disabled:opacity-50"
+              >
+                {packageProgress.active ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Descargando paquete...
+                  </>
+                ) : (
+                  <>
+                    <Download className="w-4 h-4" />
+                    Descargar Paquete ({(packageRecord.unitDetails?.length || 0) + (includeGeneralPdf ? 1 : 0)} PDFs)
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
