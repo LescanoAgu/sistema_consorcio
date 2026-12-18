@@ -588,7 +588,7 @@ export const updateJoinRequest = async (id: string, status: 'APPROVED' | 'REJECT
  */
 export const importDebtsBatch = async (
     consortiumId: string,
-    unitDebtsUpdates: { unitId: string; debts: DebtItem[] }[]
+    unitDebtsUpdates: { unitId: string; debts: DebtItem[]; initialBalance?: number }[]
 ): Promise<void> => {
     const CHUNK_SIZE = 450;
     for (let i = 0; i < unitDebtsUpdates.length; i += CHUNK_SIZE) {
@@ -596,7 +596,11 @@ export const importDebtsBatch = async (
         const batch = writeBatch(db);
         chunk.forEach(update => {
             const unitRef = doc(db, `consortiums/${consortiumId}/units`, update.unitId);
-            batch.update(unitRef, { debts: update.debts });
+            const payload: { debts: DebtItem[]; initialBalance?: number } = { debts: update.debts };
+            if (update.initialBalance !== undefined) {
+                payload.initialBalance = update.initialBalance;
+            }
+            batch.update(unitRef, payload);
         });
         await batch.commit();
     }

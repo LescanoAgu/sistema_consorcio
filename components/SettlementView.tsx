@@ -1,7 +1,7 @@
-import React, { useMemo, useState } from 'react';
-import { Unit, Expense, ExpenseDistributionType, SettlementRecord, ConsortiumSettings, ViewState, Consortium, Payment } from '../types';
-import { Archive, FileText, Calculator, Calendar, User, Download, CheckSquare, AlertTriangle } from 'lucide-react';
-import { generateSettlementPDF, generateIndividualCouponPDF, normalizePeriod } from '../services/pdfService';
+import React, { useMemo, useState, useRef, useEffect } from 'react';
+import { Unit, Expense, ExpenseDistributionType, SettlementRecord, ConsortiumSettings, ViewState, Consortium, Payment, DebtItem } from '../types';
+import { Archive, FileText, Calculator, Calendar, User, Download, CheckSquare, AlertTriangle, CheckCircle2, X, Loader2, Printer, Users } from 'lucide-react';
+import { generateSettlementPDF, generateIndividualCouponPDF, normalizePeriod, isCurrentPeriodDebt } from '../services/pdfService';
 
 const MONTH_NAMES = [
   'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
@@ -51,6 +51,45 @@ const SettlementView: React.FC<SettlementViewProps> = ({
   const [couponMessage, setCouponMessage] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
   const [testUnitId, setTestUnitId] = useState<string>(''); // Para elegir la UF de prueba
+  const [showOnlyDebtors, setShowOnlyDebtors] = useState(false);
+
+  // Modal de confirmación de cierre y resumen post-liquidación (con deudores y progreso de cupones)
+  const [isCloseModalOpen, setIsCloseModalOpen] = useState(false);
+  const [closeStage, setCloseStage] = useState<'CONFIRM' | 'CLOSING' | 'DONE'>('CONFIRM');
+  const [downloadProgress, setDownloadProgress] = useState<{ completed: number; total: number; currentUnit?: string }>({ completed: 0, total: 0 });
+  const [closedSnapshot, setClosedSnapshot] = useState<{
+    periodLabel: string;
+    totalMonthToEmit: number;
+    totalPriorDebt: number;
+    totalUnitsCount: number;
+    debtorUnits: Array<{
+      unitId: string;
+      unitNumber: string;
+      owner: string;
+      total: number;
+      priorDebtTotal: number;
+      priorDebtCount: number;
+      priorDebts: DebtItem[];
+      initialBalance: number;
+      totalWithDebt: number;
+    }>;
+    unitsToPrint: Array<{
+      unitId: string;
+      unitNumber: string;
+      owner: string;
+    }>;
+    rawUnits: Unit[];
+    record: SettlementRecord;
+    consortiumData: Consortium;
+  } | null>(null);
+
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
   
   const today = new Date();
   const initialPeriod = useMemo(() => {
@@ -80,8 +119,8 @@ const SettlementView: React.FC<SettlementViewProps> = ({
   const [firstDate, setFirstDate] = useState(nextMonth.toISOString().split('T')[0]);
   const [secondDate, setSecondDate] = useState(nextMonthEnd.toISOString().split('T')[0]);
 
-  // CÁLCULO INTELIGENTE UNIDAD POR UNIDAD
-  const { totalOrdinary, totalExtraordinary, totalReserveSpent, reserveContribution, totalCreditApplied, occupiedCount, freeCount, reserveBalanceStart, newReserveBalance, unitDebts } = useMemo(() => {
+  // CÁLCULO INTELIGENTE UNIDAD POR UNIDAD (INCLUYENDO DEUDA ACUMULADA PREVIA)
+  const { totalOrdinary, totalExtraordinary, totalReserveSpent, reserveContribution, totalCreditApplied, occupiedCount, freeCount, reserveBalanceStart, newReserveBalance, unitDebts, debtorUnits, totalPriorDebt } = useMemo(() => {
       let tOrd = 0;
       let tExt = 0;
       let tRes = 0;
@@ -163,6 +202,14 @@ const SettlementView: React.FC<SettlementViewProps> = ({
                totalCreditsUsed = Number((totalCreditsUsed + creditApplied).toFixed(2));
            }
 
+           // Deuda acumulada de períodos anteriores (misma lógica exacta que imprime el cupón PDF)
+           const priorDebts = (u.debts || []).filter(d => !isCurrentPeriodDebt(d.period, selectedPeriodLabel));
+           const initialBal = Number(u.initialBalance || 0) > 0 ? Number(Number(u.initialBalance).toFixed(2)) : 0;
+           const priorPeriodsSum = priorDebts.reduce((acc, d) => Number((acc + (d.total || 0)).toFixed(2)), 0);
+           const priorDebtTotal = Number((priorPeriodsSum + initialBal).toFixed(2));
+           const priorDebtCount = priorDebts.length + (initialBal > 0 ? 1 : 0);
+           const totalWithDebt = Number((netTotal + priorDebtTotal).toFixed(2));
+
            return {
                unitId: u.id,
                unitNumber: u.unitNumber,
@@ -174,9 +221,17 @@ const SettlementView: React.FC<SettlementViewProps> = ({
                reserveAmount: reserveShare,
                grossTotal,
                creditApplied,
-               total: netTotal
+               total: netTotal,
+               priorDebts,
+               initialBalance: initialBal,
+               priorDebtTotal,
+               priorDebtCount,
+               totalWithDebt
            };
       }).sort((a, b) => a.unitNumber.localeCompare(b.unitNumber, undefined, { numeric: true }));
+
+      const debtorsList = detailedUnits.filter(u => u.priorDebtTotal > 0);
+      const sumPriorDebt = Number(debtorsList.reduce((acc, u) => acc + u.priorDebtTotal, 0).toFixed(2));
 
       const resContribution = totalActualReserveContribution;
 
@@ -195,9 +250,32 @@ const SettlementView: React.FC<SettlementViewProps> = ({
           freeCount: frCount,
           reserveBalanceStart: resBalanceStart,
           newReserveBalance: resBalanceAtClose,
-          unitDebts: detailedUnits
+          unitDebts: detailedUnits,
+          debtorUnits: debtorsList,
+          totalPriorDebt: sumPriorDebt
       };
-  }, [units, expenses, settings]);
+  }, [units, expenses, settings, selectedPeriodLabel]);
+
+  const displayedUnits = useMemo(() => {
+      return showOnlyDebtors ? unitDebts.filter(u => u.priorDebtTotal > 0) : unitDebts;
+  }, [unitDebts, showOnlyDebtors]);
+
+  const unitsEligibleForCoupons = useMemo(() => {
+      return unitDebts.filter(u => u.grossTotal > 0 || u.total > 0 || u.priorDebtTotal > 0);
+  }, [unitDebts]);
+
+  const summarizePriorPeriods = (priorDebts: DebtItem[], initialBal: number): string => {
+      const parts: string[] = [];
+      if (initialBal > 0) parts.push('Saldo inicial');
+      if (priorDebts.length === 1) {
+          parts.push(priorDebts[0].period);
+      } else if (priorDebts.length === 2) {
+          parts.push(`${priorDebts[0].period} y ${priorDebts[1].period}`);
+      } else if (priorDebts.length > 2) {
+          parts.push(`${priorDebts.length} períodos (${priorDebts[0].period} a ${priorDebts[priorDebts.length - 1].period})`);
+      }
+      return parts.join(' + ') || '-';
+  };
 
   const preparePDFData = async () => {
       let logoBase64 = null;
@@ -271,14 +349,93 @@ const SettlementView: React.FC<SettlementViewProps> = ({
       setIsProcessing(false);
   };
 
-  const handleClose = async () => {
+  const buildSafeUnit = (rawUnit: Unit | undefined, fallbackId: string, fallbackNum: string, fallbackOwner: string): Unit => ({
+      id: fallbackId,
+      unitNumber: rawUnit?.unitNumber || fallbackNum || '?',
+      ownerName: rawUnit?.ownerName || fallbackOwner || '?',
+      block: rawUnit?.block || '',
+      proratePercentage: Number(rawUnit?.proratePercentage || 0),
+      initialBalance: rawUnit?.initialBalance || 0,
+      creditBalance: rawUnit?.creditBalance || 0,
+      authorizedEmails: rawUnit?.authorizedEmails || [],
+      debts: rawUnit?.debts || [],
+      isOccupied: rawUnit?.isOccupied,
+      contributesToReserve: rawUnit?.contributesToReserve
+  });
+
+  const downloadCouponsSequentially = async (
+      unitsList: Array<{ unitId: string; unitNumber: string; owner: string }>,
+      rawUnitsSnap: Unit[],
+      recordSnap: SettlementRecord,
+      consortiumSnap: Consortium
+  ) => {
+      if (isMountedRef.current) {
+          setDownloadProgress({ completed: 0, total: unitsList.length, currentUnit: unitsList[0]?.unitNumber });
+      }
+      for (let i = 0; i < unitsList.length; i++) {
+          const item = unitsList[i];
+          if (isMountedRef.current) {
+              setDownloadProgress({ completed: i, total: unitsList.length, currentUnit: item.unitNumber });
+          }
+          const rawUnit = rawUnitsSnap.find(u => u.id === item.unitId);
+          const safeUnit = buildSafeUnit(rawUnit, item.unitId, item.unitNumber, item.owner);
+          generateIndividualCouponPDF(recordSnap, safeUnit, consortiumSnap, settings, rawUnitsSnap);
+          if (isMountedRef.current) {
+              setDownloadProgress({ completed: i + 1, total: unitsList.length, currentUnit: item.unitNumber });
+          }
+          if (i < unitsList.length - 1) {
+              await new Promise(resolve => setTimeout(resolve, 450));
+          }
+      }
+  };
+
+  const handleOpenCloseModal = () => {
       if (existingSettlementForPeriod) {
           alert(`⚠️ BLOQUEADO: Ya existe una liquidación cerrada para "${selectedPeriodLabel.toUpperCase()}".\n\nCambiá el Período a Liquidar para no sobrescribir el historial ni las deudas de ese mes.`);
           return;
       }
-      if(!confirm(`¿CONFIRMAR CIERRE DEFINITIVO DE ${selectedPeriodLabel.toUpperCase()}?\n\n1. Se guardará en el historial bajo el período "${selectedPeriodLabel}".\n2. Se generará la cuota de ese período en cada unidad.\n3. Se DESCARGARÁN todos los cupones a tu PC.`)) return;
+      setCloseStage('CONFIRM');
+      setClosedSnapshot(null);
+      setDownloadProgress({ completed: 0, total: unitsEligibleForCoupons.length });
+      setIsCloseModalOpen(true);
+  };
+
+  const handleConfirmCloseAndPrint = async () => {
+      if (existingSettlementForPeriod) {
+          alert(`⚠️ BLOQUEADO: Ya existe una liquidación cerrada para "${selectedPeriodLabel.toUpperCase()}".`);
+          setIsCloseModalOpen(false);
+          return;
+      }
+
       setIsProcessing(true);
-      
+      setCloseStage('CLOSING');
+
+      // Capturar snapshot exacto previo al cierre (antes de que onCloseMonth actualice units y vacíe expenses)
+      const rawUnitsSnapshot = units.map(u => ({
+          ...u,
+          debts: (u.debts || []).map(d => ({ ...d }))
+      }));
+      const unitsToPrintSnapshot = unitsEligibleForCoupons.map(u => ({
+          unitId: u.unitId,
+          unitNumber: u.unitNumber,
+          owner: u.owner
+      }));
+      const debtorUnitsSnapshot = debtorUnits.map(u => ({
+          unitId: u.unitId,
+          unitNumber: u.unitNumber,
+          owner: u.owner,
+          total: u.total,
+          priorDebtTotal: u.priorDebtTotal,
+          priorDebtCount: u.priorDebtCount,
+          priorDebts: [...u.priorDebts],
+          initialBalance: u.initialBalance,
+          totalWithDebt: u.totalWithDebt
+      }));
+      const periodSnapshot = selectedPeriodLabel;
+      const totalMonthSnapshot = Number((totalOrdinary + totalExtraordinary + reserveContribution - totalCreditApplied).toFixed(2));
+      const totalPriorDebtSnapshot = totalPriorDebt;
+      const totalUnitsCountSnapshot = unitDebts.length;
+
       const { consortiumData } = await preparePDFData();
 
       const lastSettlement = history && history.length > 0 ? history[0] : null;
@@ -287,7 +444,7 @@ const SettlementView: React.FC<SettlementViewProps> = ({
       const totalCollected = recentPayments.reduce((sum, p) => sum + p.amount, 0);
 
       const record: SettlementRecord = {
-          id: '', month: selectedPeriodLabel, dateClosed: new Date().toISOString(),
+          id: '', month: periodSnapshot, dateClosed: new Date().toISOString(),
           totalExpenses: totalOrdinary + totalExtraordinary, totalCollected, reserveBalanceStart: reserveBalanceStart,
           reserveContribution, reserveExpense: totalReserveSpent, reserveBalanceAtClose: newReserveBalance,
           firstExpirationDate: firstDate, secondExpirationDate: secondDate, snapshotExpenses: expenses, snapshotPayments: recentPayments, couponMessage,
@@ -306,35 +463,32 @@ const SettlementView: React.FC<SettlementViewProps> = ({
 
       try {
           await onCloseMonth(record);
-          const unitsToPrint = unitDebts.filter(u => u.grossTotal > 0 || u.total > 0);
-          
-          let delay = 0;
-          unitsToPrint.forEach((debtItem) => {
-              setTimeout(() => {
-                  const rawUnit = units.find(u => u.id === debtItem.unitId);
-                  const safeUnit: Unit = {
-                      id: debtItem.unitId, 
-                      unitNumber: debtItem.unitNumber || '?', 
-                      ownerName: debtItem.owner || '?',
-                      block: rawUnit?.block || '',
-                      proratePercentage: Number(rawUnit?.proratePercentage || 0), 
-                      initialBalance: rawUnit?.initialBalance || 0, 
-                      creditBalance: rawUnit?.creditBalance || 0,
-                      authorizedEmails: rawUnit?.authorizedEmails || [], 
-                      debts: rawUnit?.debts || [],
-                      isOccupied: rawUnit?.isOccupied,
-                      contributesToReserve: rawUnit?.contributesToReserve
-                  };
-                  generateIndividualCouponPDF(finalRecordForPDF, safeUnit, consortiumData, settings, units);
-              }, delay);
-              delay += 500;
-          });
 
-          alert(`Liquidación de ${selectedPeriodLabel.toUpperCase()} cerrada exitosamente.\n\nSe están descargando ${unitsToPrint.length} cupones de pago.`);
+          if (isMountedRef.current) {
+              setClosedSnapshot({
+                  periodLabel: periodSnapshot,
+                  totalMonthToEmit: totalMonthSnapshot,
+                  totalPriorDebt: totalPriorDebtSnapshot,
+                  totalUnitsCount: totalUnitsCountSnapshot,
+                  debtorUnits: debtorUnitsSnapshot,
+                  unitsToPrint: unitsToPrintSnapshot,
+                  rawUnits: rawUnitsSnapshot,
+                  record: finalRecordForPDF,
+                  consortiumData
+              });
+              setCloseStage('DONE');
+          }
+
+          await downloadCouponsSequentially(unitsToPrintSnapshot, rawUnitsSnapshot, finalRecordForPDF, consortiumData);
       } catch (error: any) {
+          if (isMountedRef.current) {
+              setCloseStage('CONFIRM');
+          }
           alert(error?.message || "Error al cerrar el mes.");
       } finally {
-          setIsProcessing(false);
+          if (isMountedRef.current) {
+              setIsProcessing(false);
+          }
       }
   };
 
@@ -367,7 +521,7 @@ const SettlementView: React.FC<SettlementViewProps> = ({
                   {isProcessing ? 'Generando...' : <><FileText className="w-4 h-4" /> Expensa Global</>}
               </button>
               <button
-                  onClick={handleClose}
+                  onClick={handleOpenCloseModal}
                   disabled={isProcessing || !!existingSettlementForPeriod}
                   title={existingSettlementForPeriod ? `El período ${selectedPeriodLabel} ya existe en el historial` : `Cerrar liquidación de ${selectedPeriodLabel}`}
                   className="flex items-center gap-2 px-6 py-2 bg-indigo-600 text-white font-bold rounded-lg hover:bg-indigo-700 shadow-lg shadow-indigo-200 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
@@ -452,6 +606,40 @@ const SettlementView: React.FC<SettlementViewProps> = ({
                           <span className="text-slate-800">Total a Emitir</span>
                           <span className="text-indigo-600">{formatCurrency(totalOrdinary + totalExtraordinary + reserveContribution - totalCreditApplied)}</span>
                       </div>
+
+                      {/* Bloque resumen de Deudas Acumuladas Previas */}
+                      <div className={`mt-3 p-3 rounded-xl border ${debtorUnits.length > 0 ? 'bg-red-50 border-red-200' : 'bg-emerald-50 border-emerald-200'}`}>
+                          <div className="flex items-center justify-between gap-2">
+                              <span className={`text-xs font-bold flex items-center gap-1.5 ${debtorUnits.length > 0 ? 'text-red-800' : 'text-emerald-800'}`}>
+                                  {debtorUnits.length > 0 ? (
+                                      <><AlertTriangle className="w-4 h-4 text-red-600 shrink-0" /> Deudas Acumuladas</>
+                                  ) : (
+                                      <><CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" /> Sin Deudas Previas</>
+                                  )}
+                              </span>
+                              <span className={`text-sm font-black ${debtorUnits.length > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+                                  {formatCurrency(totalPriorDebt)}
+                              </span>
+                          </div>
+                          {debtorUnits.length > 0 ? (
+                              <div className="flex items-center justify-between mt-1.5">
+                                  <span className="text-[11px] text-red-700">
+                                      <strong>{debtorUnits.length}</strong> de {unitDebts.length} UF arrastran mora
+                                  </span>
+                                  <button
+                                      type="button"
+                                      onClick={() => setShowOnlyDebtors(prev => !prev)}
+                                      className="text-[11px] font-bold text-red-700 underline hover:text-red-900"
+                                  >
+                                      {showOnlyDebtors ? 'Ver todas' : 'Filtrar deudores'}
+                                  </button>
+                              </div>
+                          ) : (
+                              <p className="text-[11px] text-emerald-700 mt-1">
+                                  Todas las unidades se encuentran al día.
+                              </p>
+                          )}
+                      </div>
                   </div>
               </div>
 
@@ -482,56 +670,422 @@ const SettlementView: React.FC<SettlementViewProps> = ({
           </div>
 
           <div className="md:col-span-2 bg-white p-6 rounded-xl shadow-sm border border-slate-200 flex flex-col h-[700px]">
-              <h3 className="font-bold text-slate-700 mb-1 flex items-center gap-2"><User className="w-5 h-5 text-indigo-500"/> Distribución Final por Unidad</h3>
-              <p className="text-xs text-slate-500 mb-4">
-                  El Fondo de Reserva ({settings.monthlyReserveContributionPercentage}%) se aplica sobre gastos ordinarios únicamente a las unidades ocupadas.
-              </p>
-              <div className="flex-1 overflow-y-auto pr-2">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
+                  <div>
+                      <h3 className="font-bold text-slate-700 flex items-center gap-2"><User className="w-5 h-5 text-indigo-500"/> Distribución Final por Unidad</h3>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                          El Fondo de Reserva ({settings.monthlyReserveContributionPercentage}%) se aplica sobre gastos ordinarios únicamente a las unidades ocupadas.
+                      </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 bg-slate-100 p-1 rounded-lg self-start sm:self-auto shrink-0">
+                      <button
+                          type="button"
+                          onClick={() => setShowOnlyDebtors(false)}
+                          className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors ${!showOnlyDebtors ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+                      >
+                          Todas ({unitDebts.length})
+                      </button>
+                      <button
+                          type="button"
+                          onClick={() => setShowOnlyDebtors(true)}
+                          className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors flex items-center gap-1 ${
+                              showOnlyDebtors
+                                  ? 'bg-red-600 text-white shadow-sm'
+                                  : debtorUnits.length > 0
+                                      ? 'text-red-700 hover:bg-red-50'
+                                      : 'text-slate-400'
+                          }`}
+                      >
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                          Con Deuda ({debtorUnits.length})
+                      </button>
+                  </div>
+              </div>
+              <div className="flex-1 overflow-y-auto pr-1">
                   <table className="w-full text-sm">
-                      <thead className="bg-slate-100 text-slate-600 sticky top-0 uppercase text-xs">
+                      <thead className="bg-slate-100 text-slate-600 sticky top-0 uppercase text-[11px] z-10">
                           <tr>
-                              <th className="px-3 py-3 text-left">UF</th>
-                              <th className="px-3 py-3 text-left">Propietario</th>
-                              <th className="px-3 py-3 text-right">Ord. + Ext.</th>
-                              <th className="px-3 py-3 text-right">F. Reserva</th>
-                              <th className="px-3 py-3 text-right">Cuota Período</th>
+                              <th className="px-2.5 py-3 text-left">UF</th>
+                              <th className="px-2.5 py-3 text-left">Propietario</th>
+                              <th className="px-2.5 py-3 text-right">Ord. + Ext.</th>
+                              <th className="px-2.5 py-3 text-right">F. Reserva</th>
+                              <th className="px-2.5 py-3 text-right">Cuota Mes</th>
+                              <th className="px-2.5 py-3 text-right">Deuda Acum.</th>
+                              <th className="px-2.5 py-3 text-right">Total Cupón</th>
                           </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                          {unitDebts.map(u => (
-                              <tr key={u.unitId} className="hover:bg-slate-50 transition-colors">
-                                  <td className="px-3 py-3 font-bold text-slate-800">{u.unitNumber}</td>
-                                  <td className="px-3 py-3 text-slate-600">
-                                      <div className="truncate max-w-[160px] font-medium">{u.owner}</div>
-                                      {!u.isOccupied && (
-                                          <span className="inline-block text-[10px] bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded font-bold mt-0.5">
-                                              Local Libre (Sin Reserva)
-                                          </span>
-                                      )}
-                                      {u.creditApplied > 0 && (
-                                          <span className="inline-block text-[10px] bg-indigo-100 text-indigo-700 px-1.5 py-0.5 rounded font-bold mt-0.5 ml-1">
-                                              Saldo a favor: -{formatCurrency(u.creditApplied)}
-                                          </span>
-                                      )}
+                          {displayedUnits.length === 0 ? (
+                              <tr>
+                                  <td colSpan={7} className="px-4 py-12 text-center text-slate-400 text-sm">
+                                      No hay unidades con deuda acumulada.
                                   </td>
-                                  <td className="px-3 py-3 text-right text-slate-600 font-medium">
-                                      {formatCurrency(u.ordinaryAmount + u.extraordinaryAmount)}
-                                  </td>
-                                  <td className="px-3 py-3 text-right">
-                                      {u.isOccupied ? (
-                                          <span className="font-bold text-emerald-600">+{formatCurrency(u.reserveAmount)}</span>
-                                      ) : (
-                                          <span className="text-xs font-bold text-amber-600">Exento ($0)</span>
-                                      )}
-                                  </td>
-                                  <td className="px-3 py-3 text-right font-black text-indigo-700">{formatCurrency(u.total)}</td>
                               </tr>
-                          ))}
+                          ) : displayedUnits.map(u => {
+                              const hasDebt = u.priorDebtTotal > 0;
+                              return (
+                                  <tr
+                                      key={u.unitId}
+                                      className={`transition-colors ${hasDebt ? 'bg-red-50/40 hover:bg-red-50/80' : 'hover:bg-slate-50'}`}
+                                  >
+                                      <td className="px-2.5 py-3 font-bold text-slate-800 whitespace-nowrap">
+                                          <div className="flex items-center gap-1.5">
+                                              {hasDebt && <span className="w-2 h-2 rounded-full bg-red-500 shrink-0" title="Tiene deuda acumulada" />}
+                                              <span>{u.unitNumber}</span>
+                                          </div>
+                                      </td>
+                                      <td className="px-2.5 py-3 text-slate-600">
+                                          <div className="truncate max-w-[145px] font-medium">{u.owner}</div>
+                                          {!u.isOccupied && (
+                                              <span className="inline-block text-[10px] bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded font-bold mt-0.5">
+                                                  Libre (Sin Reserva)
+                                              </span>
+                                          )}
+                                          {u.creditApplied > 0 && (
+                                              <span className="inline-block text-[10px] bg-indigo-100 text-indigo-700 px-1.5 py-0.5 rounded font-bold mt-0.5 ml-1">
+                                                  A favor: -{formatCurrency(u.creditApplied)}
+                                              </span>
+                                          )}
+                                      </td>
+                                      <td className="px-2.5 py-3 text-right text-slate-600 font-medium whitespace-nowrap">
+                                          {formatCurrency(u.ordinaryAmount + u.extraordinaryAmount)}
+                                      </td>
+                                      <td className="px-2.5 py-3 text-right whitespace-nowrap">
+                                          {u.isOccupied ? (
+                                              <span className="font-bold text-emerald-600">+{formatCurrency(u.reserveAmount)}</span>
+                                          ) : (
+                                              <span className="text-xs font-bold text-amber-600">$0</span>
+                                          )}
+                                      </td>
+                                      <td className="px-2.5 py-3 text-right font-bold text-indigo-700 whitespace-nowrap">
+                                          {formatCurrency(u.total)}
+                                      </td>
+                                      <td className="px-2.5 py-3 text-right whitespace-nowrap">
+                                          {hasDebt ? (
+                                              <div>
+                                                  <span className="font-black text-red-600">{formatCurrency(u.priorDebtTotal)}</span>
+                                                  <div className="text-[10px] text-red-500 font-semibold">
+                                                      {u.priorDebtCount} {u.priorDebtCount === 1 ? 'ítem' : 'períodos'}
+                                                  </div>
+                                              </div>
+                                          ) : (
+                                              <span className="inline-block text-[10px] bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded-full font-bold">
+                                                  Al día
+                                              </span>
+                                          )}
+                                      </td>
+                                      <td className={`px-2.5 py-3 text-right font-black whitespace-nowrap ${hasDebt ? 'text-slate-900' : 'text-slate-500'}`}>
+                                          {formatCurrency(u.totalWithDebt)}
+                                      </td>
+                                  </tr>
+                              );
+                          })}
                       </tbody>
                   </table>
               </div>
           </div>
       </div>
+
+      {/* MODAL DE CONFIRMACIÓN DE LIQUIDACIÓN Y REPORTE DE DEUDAS ACUMULADAS */}
+      {isCloseModalOpen && (() => {
+          const isDone = closeStage === 'DONE' && closedSnapshot;
+          const modalPeriodLabel = isDone ? closedSnapshot.periodLabel : selectedPeriodLabel;
+          const modalTotalMonth = isDone
+              ? closedSnapshot.totalMonthToEmit
+              : Number((totalOrdinary + totalExtraordinary + reserveContribution - totalCreditApplied).toFixed(2));
+          const modalDebtors = isDone ? closedSnapshot.debtorUnits : debtorUnits;
+          const modalTotalPriorDebt = isDone ? closedSnapshot.totalPriorDebt : totalPriorDebt;
+          const modalTotalUnitsCount = isDone ? closedSnapshot.totalUnitsCount : unitDebts.length;
+          const modalCouponsCount = isDone ? closedSnapshot.unitsToPrint.length : unitsEligibleForCoupons.length;
+          const upToDateCount = Math.max(0, modalTotalUnitsCount - modalDebtors.length);
+          const isDownloadingCoupons = Boolean(isDone && downloadProgress.completed < downloadProgress.total);
+
+          return (
+              <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
+                  <div className="bg-white rounded-2xl max-w-4xl w-full p-6 shadow-2xl border border-slate-200 flex flex-col max-h-[92vh]">
+                      {/* Header */}
+                      <div className="flex items-start justify-between gap-4 pb-4 border-b border-slate-100">
+                          <div className="flex items-center gap-3">
+                              <div className={`p-3 rounded-xl ${isDone ? 'bg-emerald-100 text-emerald-700' : 'bg-indigo-100 text-indigo-700'}`}>
+                                  {isDone ? <CheckCircle2 className="w-6 h-6" /> : <Printer className="w-6 h-6" />}
+                              </div>
+                              <div>
+                                  <h3 className="text-xl font-black text-slate-800">
+                                      {isDone
+                                          ? `Liquidación de ${modalPeriodLabel.toUpperCase()} Cerrada`
+                                          : `Confirmar Cierre — ${modalPeriodLabel.toUpperCase()}`}
+                                  </h3>
+                                  <p className="text-xs text-slate-500 mt-0.5">
+                                      {isDone
+                                          ? 'El cierre quedó guardado en el Archivo Histórico y se emitieron las cuotas del período.'
+                                          : 'Revisá quiénes arrastran deudas acumuladas antes de cerrar el mes e imprimir los cupones automáticamente.'}
+                                  </p>
+                              </div>
+                          </div>
+                          {closeStage !== 'CLOSING' && (
+                              <button
+                                  type="button"
+                                  onClick={() => setIsCloseModalOpen(false)}
+                                  className="p-2 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-100 transition-colors"
+                              >
+                                  <X className="w-5 h-5" />
+                              </button>
+                          )}
+                      </div>
+
+                      {/* Contenido Scrolleable */}
+                      <div className="my-4 overflow-y-auto flex-1 pr-1 space-y-4">
+                          {/* Barra de progreso automática de cupones cuando ya cerró */}
+                          {isDone && (
+                              <div className={`p-4 rounded-xl border ${isDownloadingCoupons ? 'bg-indigo-50 border-indigo-200' : 'bg-emerald-50 border-emerald-200'}`}>
+                                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                      <div className="flex items-center gap-2.5">
+                                          {isDownloadingCoupons ? (
+                                              <Loader2 className="w-5 h-5 text-indigo-600 animate-spin shrink-0" />
+                                          ) : (
+                                              <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                                          )}
+                                          <div>
+                                              <p className={`text-sm font-bold ${isDownloadingCoupons ? 'text-indigo-900' : 'text-emerald-900'}`}>
+                                                  {isDownloadingCoupons
+                                                      ? `Descargando cupones automáticamente (${downloadProgress.completed} de ${downloadProgress.total}) — UF ${downloadProgress.currentUnit || ''}`
+                                                      : `¡Listo! Se descargaron ${downloadProgress.total} cupones PDF automáticamente.`}
+                                              </p>
+                                              <p className="text-[11px] text-slate-600 mt-0.5">
+                                                  Si tu navegador bloqueó descargas múltiples, permitilas en la barra de direcciones o descargá nuevamente desde acá.
+                                              </p>
+                                          </div>
+                                      </div>
+                                      <div className="flex items-center gap-2 shrink-0">
+                                          <button
+                                              type="button"
+                                              onClick={() => generateSettlementPDF(closedSnapshot.record, closedSnapshot.consortiumData, closedSnapshot.rawUnits)}
+                                              className="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-sm"
+                                          >
+                                              <FileText className="w-3.5 h-3.5" /> Expensa Global
+                                          </button>
+                                          <button
+                                              type="button"
+                                              disabled={isDownloadingCoupons}
+                                              onClick={() => downloadCouponsSequentially(
+                                                  closedSnapshot.unitsToPrint,
+                                                  closedSnapshot.rawUnits,
+                                                  closedSnapshot.record,
+                                                  closedSnapshot.consortiumData
+                                              )}
+                                              className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-sm disabled:opacity-50"
+                                          >
+                                              <Download className="w-3.5 h-3.5" /> Re-descargar ({modalCouponsCount})
+                                          </button>
+                                      </div>
+                                  </div>
+                                  {downloadProgress.total > 0 && (
+                                      <div className="w-full h-2 bg-white/80 rounded-full overflow-hidden mt-3 border border-slate-200/70">
+                                          <div
+                                              className={`h-full transition-all duration-300 ${isDownloadingCoupons ? 'bg-indigo-600' : 'bg-emerald-500'}`}
+                                              style={{ width: `${Math.round((downloadProgress.completed / downloadProgress.total) * 100)}%` }}
+                                          />
+                                      </div>
+                                  )}
+                              </div>
+                          )}
+
+                          {/* Tarjetas KPI */}
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                              <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
+                                  <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Expensas del Mes</p>
+                                  <p className="text-base font-black text-indigo-700 mt-0.5">{formatCurrency(modalTotalMonth)}</p>
+                              </div>
+                              <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
+                                  <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Cupones PDF</p>
+                                  <p className="text-base font-black text-slate-800 mt-0.5">{modalCouponsCount} unidades</p>
+                              </div>
+                              <div className={`p-3 rounded-xl border ${modalDebtors.length > 0 ? 'bg-red-50 border-red-200' : 'bg-emerald-50 border-emerald-200'}`}>
+                                  <p className={`text-[10px] uppercase font-bold tracking-wider ${modalDebtors.length > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
+                                      UF con Deuda Acum.
+                                  </p>
+                                  <p className={`text-base font-black mt-0.5 ${modalDebtors.length > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+                                      {modalDebtors.length} de {modalTotalUnitsCount}
+                                  </p>
+                              </div>
+                              <div className={`p-3 rounded-xl border ${modalDebtors.length > 0 ? 'bg-red-50 border-red-200' : 'bg-emerald-50 border-emerald-200'}`}>
+                                  <p className={`text-[10px] uppercase font-bold tracking-wider ${modalDebtors.length > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
+                                      Deuda Acum. Total
+                                  </p>
+                                  <p className={`text-base font-black mt-0.5 ${modalDebtors.length > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+                                      {formatCurrency(modalTotalPriorDebt)}
+                                  </p>
+                              </div>
+                          </div>
+
+                          {/* LISTADO DE UNIDADES CON DEUDA ACUMULADA */}
+                          <div>
+                              <div className="flex items-center justify-between mb-2">
+                                  <h4 className="text-sm font-black text-slate-800 flex items-center gap-2">
+                                      <AlertTriangle className={`w-4 h-4 ${modalDebtors.length > 0 ? 'text-red-600' : 'text-emerald-600'}`} />
+                                      Unidades con Deuda Acumulada ({modalDebtors.length})
+                                  </h4>
+                                  <span className="text-xs text-slate-500 flex items-center gap-1">
+                                      <Users className="w-3.5 h-3.5 text-emerald-600" />
+                                      <strong>{upToDateCount}</strong> UF al día
+                                  </span>
+                              </div>
+
+                              {modalDebtors.length === 0 ? (
+                                  <div className="p-6 bg-emerald-50 border border-emerald-200 rounded-xl text-center">
+                                      <CheckCircle2 className="w-8 h-8 text-emerald-600 mx-auto mb-2" />
+                                      <p className="text-sm font-bold text-emerald-900">
+                                          ¡Todas las unidades están al día!
+                                      </p>
+                                      <p className="text-xs text-emerald-700 mt-0.5">
+                                          Ningún propietario arrastra deuda acumulada de períodos anteriores.
+                                      </p>
+                                  </div>
+                              ) : (
+                                  <div className="border border-red-200 rounded-xl overflow-hidden shadow-sm">
+                                      <div className="max-h-72 overflow-y-auto">
+                                          <table className="w-full text-xs">
+                                              <thead className="bg-red-50 text-red-900 uppercase text-[10px] font-bold sticky top-0">
+                                                  <tr>
+                                                      <th className="px-3 py-2.5 text-left">UF</th>
+                                                      <th className="px-3 py-2.5 text-left">Propietario</th>
+                                                      <th className="px-3 py-2.5 text-left">Detalle Deuda Acumulada</th>
+                                                      <th className="px-3 py-2.5 text-right">Deuda Acum.</th>
+                                                      <th className="px-3 py-2.5 text-right">Cuota Mes</th>
+                                                      <th className="px-3 py-2.5 text-right">Total Cupón</th>
+                                                      {isDone && <th className="px-3 py-2.5 text-center">PDF</th>}
+                                                  </tr>
+                                              </thead>
+                                              <tbody className="divide-y divide-red-100 bg-white">
+                                                  {modalDebtors.map(d => (
+                                                      <tr key={d.unitId} className="hover:bg-red-50/50 transition-colors">
+                                                          <td className="px-3 py-2.5 font-black text-slate-800 whitespace-nowrap">
+                                                              {d.unitNumber}
+                                                          </td>
+                                                          <td className="px-3 py-2.5 font-medium text-slate-700">
+                                                              {d.owner}
+                                                          </td>
+                                                          <td className="px-3 py-2.5 text-slate-600 capitalize">
+                                                              {summarizePriorPeriods(d.priorDebts, d.initialBalance)}
+                                                          </td>
+                                                          <td className="px-3 py-2.5 text-right font-black text-red-600 whitespace-nowrap">
+                                                              {formatCurrency(d.priorDebtTotal)}
+                                                          </td>
+                                                          <td className="px-3 py-2.5 text-right font-semibold text-indigo-700 whitespace-nowrap">
+                                                              {formatCurrency(d.total)}
+                                                          </td>
+                                                          <td className="px-3 py-2.5 text-right font-black text-slate-900 whitespace-nowrap">
+                                                              {formatCurrency(d.totalWithDebt)}
+                                                          </td>
+                                                          {isDone && (
+                                                              <td className="px-3 py-2.5 text-center">
+                                                                  <button
+                                                                      type="button"
+                                                                      onClick={() => {
+                                                                          const rawU = closedSnapshot.rawUnits.find(u => u.id === d.unitId);
+                                                                          const safeU = buildSafeUnit(rawU, d.unitId, d.unitNumber, d.owner);
+                                                                          generateIndividualCouponPDF(closedSnapshot.record, safeU, closedSnapshot.consortiumData, settings, closedSnapshot.rawUnits);
+                                                                      }}
+                                                                      className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
+                                                                      title={`Descargar cupón de UF ${d.unitNumber}`}
+                                                                  >
+                                                                      <Download className="w-4 h-4" />
+                                                                  </button>
+                                                              </td>
+                                                          )}
+                                                      </tr>
+                                                  ))}
+                                              </tbody>
+                                              <tfoot className="bg-slate-900 text-white font-bold">
+                                                  <tr>
+                                                      <td colSpan={3} className="px-3 py-2.5 text-right uppercase text-[10px] tracking-wider">
+                                                          Totales ({modalDebtors.length} UF con deuda)
+                                                      </td>
+                                                      <td className="px-3 py-2.5 text-right text-red-300 whitespace-nowrap">
+                                                          {formatCurrency(modalTotalPriorDebt)}
+                                                      </td>
+                                                      <td className="px-3 py-2.5 text-right text-indigo-300 whitespace-nowrap">
+                                                          {formatCurrency(modalDebtors.reduce((s, u) => s + u.total, 0))}
+                                                      </td>
+                                                      <td className="px-3 py-2.5 text-right text-white whitespace-nowrap">
+                                                          {formatCurrency(modalDebtors.reduce((s, u) => s + u.totalWithDebt, 0))}
+                                                      </td>
+                                                      {isDone && <td />}
+                                                  </tr>
+                                              </tfoot>
+                                          </table>
+                                      </div>
+                                  </div>
+                              )}
+                          </div>
+
+                          {!isDone && (
+                              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-600 space-y-1">
+                                  <p className="font-bold text-slate-700">Al confirmar esta liquidación:</p>
+                                  <p>1. Se guardará definitivamente bajo el período <strong>{selectedPeriodLabel.toUpperCase()}</strong> en el Archivo Histórico.</p>
+                                  <p>2. Se imputará la cuota del mes a cada unidad y se limpiarán los gastos cargados.</p>
+                                  <p>3. Se descargarán automáticamente los <strong>{modalCouponsCount} cupones PDF</strong> a tu PC (con el anexo de deuda en las UF morosas).</p>
+                              </div>
+                          )}
+                      </div>
+
+                      {/* Footer */}
+                      <div className="pt-4 border-t border-slate-100 flex items-center justify-end gap-3">
+                          {isDone ? (
+                              <>
+                                  <button
+                                      type="button"
+                                      onClick={() => {
+                                          setIsCloseModalOpen(false);
+                                          onChangeView('history');
+                                      }}
+                                      className="px-5 py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold rounded-xl text-xs transition-colors"
+                                  >
+                                      Ir al Archivo Histórico
+                                  </button>
+                                  <button
+                                      type="button"
+                                      onClick={() => setIsCloseModalOpen(false)}
+                                      className="px-6 py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs transition-colors"
+                                  >
+                                      Cerrar
+                                  </button>
+                              </>
+                          ) : (
+                              <>
+                                  <button
+                                      type="button"
+                                      disabled={closeStage === 'CLOSING'}
+                                      onClick={() => setIsCloseModalOpen(false)}
+                                      className="px-5 py-2.5 text-slate-600 font-bold hover:bg-slate-100 rounded-xl transition-colors text-xs disabled:opacity-50"
+                                  >
+                                      Cancelar
+                                  </button>
+                                  <button
+                                      type="button"
+                                      disabled={closeStage === 'CLOSING'}
+                                      onClick={handleConfirmCloseAndPrint}
+                                      className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-md transition-all flex items-center gap-2 text-xs disabled:opacity-50"
+                                  >
+                                      {closeStage === 'CLOSING' ? (
+                                          <>
+                                              <Loader2 className="w-4 h-4 animate-spin" />
+                                              Cerrando liquidación...
+                                          </>
+                                      ) : (
+                                          <>
+                                              <Archive className="w-4 h-4" />
+                                              Confirmar y Descargar Cupones ({modalCouponsCount})
+                                          </>
+                                      )}
+                                  </button>
+                              </>
+                          )}
+                      </div>
+                  </div>
+              </div>
+          );
+      })()}
     </div>
   );
 };

@@ -1,13 +1,15 @@
 import React, { useState, useMemo, useRef } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { Unit, DebtItem, SettlementRecord, Payment, Consortium, InterestLog } from '../types';
 import { 
-  Search, Plus, Trash2, Save, Users, ChevronRight, AlertTriangle, 
+  Search, Plus, Trash2, Save, Users, ChevronRight, ChevronDown, AlertTriangle, 
   CheckSquare, Download, AlertCircle, Clock, FileSpreadsheet, 
   Upload, CheckCircle2, X, AlertOctagon, HelpCircle, ArrowRight, Loader2, Info
 } from 'lucide-react';
 import { generateDebtDetailPDF } from '../services/pdfService';
 import * as XLSX from 'xlsx';
 import { importDebtsBatch } from '../services/firestoreService';
+import { parseDebtWorkbook, ParsedDebtWorkbook, ParsedUnitGroup } from '../utils/debtExcelParser';
 
 const formatCurrency = (amount: number) => {
   return new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amount || 0);
@@ -22,42 +24,8 @@ interface DebtorsViewProps {
   onUpdateUnit: (unitId: string, updates: Partial<Unit>) => Promise<void>;
 }
 
-interface ParsedDebtRow {
-  rowNumber: number;
-  unitNumber: string;
-  period: string;
-  baseAmount: number;
-  accumulatedInterest: number;
-  status: 'VALID' | 'UNIT_NOT_FOUND' | 'INVALID_DATA';
-  errorMessage?: string;
-  unitId?: string;
-}
-
-interface GroupedUnitDebts {
-  unitId: string;
-  unitNumber: string;
-  ownerName: string;
-  newDebts: DebtItem[];
-  existingDebtsCount: number;
-  subtotalBase: number;
-  subtotalInterest: number;
-  subtotalDebt: number;
-}
-
-interface ImportPreviewSummary {
-  totalRows: number;
-  validRowsCount: number;
-  invalidRowsCount: number;
-  unitNotFoundCount: number;
-  affectedUnitsCount: number;
-  totalBaseAmount: number;
-  totalInterestAmount: number;
-  totalDebtAmount: number;
-  groupedUpdates: GroupedUnitDebts[];
-  ignoredRows: ParsedDebtRow[];
-}
-
 const DebtorsView: React.FC<DebtorsViewProps> = ({ units, setUnits, history, payments, consortium, onUpdateUnit }) => {
+  const queryClient = useQueryClient();
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedUnit, setSelectedUnit] = useState<Unit | null>(null);
   const [editingDebts, setEditingDebts] = useState<DebtItem[]>([]);
@@ -71,7 +39,11 @@ const DebtorsView: React.FC<DebtorsViewProps> = ({ units, setUnits, history, pay
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [isImportingToFirebase, setIsImportingToFirebase] = useState(false);
   const [importMode, setImportMode] = useState<'REPLACE' | 'APPEND'>('REPLACE');
-  const [previewSummary, setPreviewSummary] = useState<ImportPreviewSummary | null>(null);
+  const [parsedWorkbook, setParsedWorkbook] = useState<ParsedDebtWorkbook | null>(null);
+  const [unitAssignments, setUnitAssignments] = useState<Record<string, string>>({});
+  const [clearOtherUnits, setClearOtherUnits] = useState<boolean>(true);
+  const [resetInitialBalance, setResetInitialBalance] = useState<boolean>(true);
+  const [expandedGroupKey, setExpandedGroupKey] = useState<string | null>(null);
   const [viewingLogsDebt, setViewingLogsDebt] = useState<DebtItem | null>(null);
 
   const handleSelectUnit = (unit: Unit) => {
@@ -324,7 +296,7 @@ const DebtorsView: React.FC<DebtorsViewProps> = ({ units, setUnits, history, pay
     XLSX.writeFile(workbook, "plantilla_deudas_historicas.xlsx");
   };
 
-  // --- IMPORTACIÓN MASIVA EXCEL ---
+  // --- IMPORTACIÓN MASIVA EXCEL (SOPORTA PLANILLA MULTI-HOJA "DEUDA ..." Y PLANTILLA SIMPLE) ---
   const handleExcelFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -332,171 +304,34 @@ const DebtorsView: React.FC<DebtorsViewProps> = ({ units, setUnits, history, pay
     const reader = new FileReader();
     reader.onload = async (evt) => {
       try {
-        const bstr = evt.target?.result;
-        const workbook = XLSX.read(bstr, { type: 'binary' });
-        const sheetName = workbook.SheetNames[0];
-        const worksheet = workbook.Sheets[sheetName];
-        const rows: any[] = XLSX.utils.sheet_to_json(worksheet);
+        const buffer = evt.target?.result;
+        if (!buffer) {
+          alert("No se pudo leer el contenido del archivo Excel.");
+          return;
+        }
+        const data = new Uint8Array(buffer as ArrayBuffer);
+        const workbook = XLSX.read(data, { type: 'array' });
+        const parsed = parseDebtWorkbook(workbook, units);
 
-        if (!rows || rows.length === 0) {
-          alert("El archivo Excel está vacío o no contiene filas con datos.");
+        if (parsed.groups.length === 0) {
+          alert(
+            "No se encontraron deudas válidas para importar.\n\n" +
+            "Asegurate de subir tu planilla con hojas 'DEUDA Depto X' (columnas A-F) o la plantilla simple (Unidad, Periodo, MontoBase, InteresAcumulado)."
+          );
           return;
         }
 
-        const cleanKey = (s: string) => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "");
-        const getRowValue = (row: any, ...aliases: string[]): any => {
-          const rowKeys = Object.keys(row);
-          for (const alias of aliases) {
-            const cleanedAlias = cleanKey(alias);
-            const foundKey = rowKeys.find(k => cleanKey(k) === cleanedAlias);
-            if (foundKey && row[foundKey] !== undefined) {
-              return row[foundKey];
-            }
-          }
-          return undefined;
-        };
-
-        const parsedRows: ParsedDebtRow[] = [];
-        rows.forEach((row, idx) => {
-          const unitVal = String(getRowValue(row, "Unidad", "Depto", "UF", "Unidad Funcional") || "").trim();
-          const periodVal = String(getRowValue(row, "Periodo", "Período", "Mes") || "").trim();
-          const baseAmountRaw = getRowValue(row, "MontoBase", "Monto Base", "Capital", "Base", "Importe");
-          const interestRaw = getRowValue(row, "InteresAcumulado", "Interés Acumulado", "Interes", "Interés");
-
-          if (!unitVal && !periodVal && baseAmountRaw === undefined) {
-            return;
-          }
-
-          const baseAmount = Math.max(0, typeof baseAmountRaw === 'number' ? baseAmountRaw : parseFloat(String(baseAmountRaw || '').replace(/[^0-9.-]/g, '')) || 0);
-          const interestAmount = Math.max(0, typeof interestRaw === 'number' ? interestRaw : parseFloat(String(interestRaw || '').replace(/[^0-9.-]/g, '')) || 0);
-          const rowNum = idx + 2;
-
-          if (!unitVal) {
-            parsedRows.push({
-              rowNumber: rowNum,
-              unitNumber: 'Desconocida',
-              period: periodVal || 'Sin período',
-              baseAmount,
-              accumulatedInterest: interestAmount,
-              status: 'INVALID_DATA',
-              errorMessage: 'Falta especificar la columna Unidad.'
-            });
-            return;
-          }
-
-          const targetUnit = units.find(u => u.unitNumber.trim().toLowerCase() === unitVal.toLowerCase());
-          if (!targetUnit) {
-            parsedRows.push({
-              rowNumber: rowNum,
-              unitNumber: unitVal,
-              period: periodVal || '-',
-              baseAmount,
-              accumulatedInterest: interestAmount,
-              status: 'UNIT_NOT_FOUND',
-              errorMessage: `La unidad "${unitVal}" no existe en el consorcio actual.`
-            });
-            return;
-          }
-
-          if (!periodVal || baseAmount <= 0) {
-            parsedRows.push({
-              rowNumber: rowNum,
-              unitNumber: unitVal,
-              period: periodVal || '-',
-              baseAmount,
-              accumulatedInterest: interestAmount,
-              status: 'INVALID_DATA',
-              errorMessage: 'Debe contener un período válido y un MontoBase mayor a 0.'
-            });
-            return;
-          }
-
-          parsedRows.push({
-            rowNumber: rowNum,
-            unitNumber: targetUnit.unitNumber,
-            period: periodVal,
-            baseAmount,
-            accumulatedInterest: interestAmount,
-            status: 'VALID',
-            unitId: targetUnit.id
-          });
+        const initialAssignments: Record<string, string> = {};
+        parsed.groups.forEach(g => {
+          initialAssignments[g.groupKey] = g.matchedUnitId || '';
         });
 
-        const validRows = parsedRows.filter(r => r.status === 'VALID');
-        const ignoredRows = parsedRows.filter(r => r.status !== 'VALID');
-
-        if (validRows.length === 0) {
-          alert("No se encontraron filas válidas para importar. Verifica que los nombres de unidad coincidan exactamente con los registrados en el consorcio.");
-          return;
-        }
-
-        // Agrupar filas válidas por unidad
-        const groupsMap = new Map<string, GroupedUnitDebts>();
-        validRows.forEach(r => {
-          const u = units.find(unit => unit.id === r.unitId)!;
-          if (!groupsMap.has(u.id)) {
-            groupsMap.set(u.id, {
-              unitId: u.id,
-              unitNumber: u.unitNumber,
-              ownerName: u.ownerName,
-              newDebts: [],
-              existingDebtsCount: (u.debts || []).length,
-              subtotalBase: 0,
-              subtotalInterest: 0,
-              subtotalDebt: 0
-            });
-          }
-
-          const group = groupsMap.get(u.id)!;
-          const interestRate = r.baseAmount > 0 
-            ? Number(((r.accumulatedInterest / r.baseAmount) * 100).toFixed(2)) 
-            : 0;
-          const total = Number((r.baseAmount + r.accumulatedInterest).toFixed(2));
-          const createdAt = new Date().toISOString();
-          const interestLogs: InterestLog[] = r.accumulatedInterest > 0 ? [{
-            dateApplied: createdAt,
-            rate: interestRate,
-            addedAmount: r.accumulatedInterest,
-            currentTotal: total
-          }] : [];
-
-          const newDebt: DebtItem = {
-            id: `debt_imp_${Date.now()}_${group.newDebts.length}_${Math.random().toString(36).substr(2, 6)}`,
-            period: r.period,
-            baseAmount: r.baseAmount,
-            interestRate,
-            interestAmount: r.accumulatedInterest,
-            total,
-            paidAmount: 0,
-            createdAt,
-            interestLogs
-          };
-
-          group.newDebts.push(newDebt);
-          group.subtotalBase += r.baseAmount;
-          group.subtotalInterest += r.accumulatedInterest;
-          group.subtotalDebt += total;
-        });
-
-        const groupedUpdates = Array.from(groupsMap.values());
-        const totalBaseAmount = validRows.reduce((sum, r) => sum + r.baseAmount, 0);
-        const totalInterestAmount = validRows.reduce((sum, r) => sum + r.accumulatedInterest, 0);
-        const totalDebtAmount = totalBaseAmount + totalInterestAmount;
-
-        setPreviewSummary({
-          totalRows: parsedRows.length,
-          validRowsCount: validRows.length,
-          invalidRowsCount: parsedRows.filter(r => r.status === 'INVALID_DATA').length,
-          unitNotFoundCount: parsedRows.filter(r => r.status === 'UNIT_NOT_FOUND').length,
-          affectedUnitsCount: groupedUpdates.length,
-          totalBaseAmount,
-          totalInterestAmount,
-          totalDebtAmount,
-          groupedUpdates,
-          ignoredRows
-        });
-
+        setParsedWorkbook(parsed);
+        setUnitAssignments(initialAssignments);
         setImportMode('REPLACE');
+        setClearOtherUnits(parsed.format === 'MULTI_SHEET_DEUDA');
+        setResetInitialBalance(true);
+        setExpandedGroupKey(null);
         setIsImportModalOpen(true);
       } catch (err) {
         console.error("Error al procesar el archivo Excel:", err);
@@ -506,51 +341,155 @@ const DebtorsView: React.FC<DebtorsViewProps> = ({ units, setUnits, history, pay
       }
     };
 
-    reader.readAsBinaryString(file);
+    reader.readAsArrayBuffer(file);
   };
 
+  // Resumen reactivo de la importación según las asignaciones manuales/automáticas y checkboxes
+  const resolvedImport = useMemo(() => {
+    if (!parsedWorkbook) return null;
+
+    const mergedByUnitId = new Map<string, {
+      unit: Unit;
+      newDebts: DebtItem[];
+      subtotalBase: number;
+      subtotalInterest: number;
+      subtotalDebt: number;
+      sourceLabels: string[];
+    }>();
+
+    const unassignedGroups: ParsedUnitGroup[] = [];
+
+    parsedWorkbook.groups.forEach(group => {
+      const assignedId = unitAssignments[group.groupKey] || '';
+      const unit = units.find(u => u.id === assignedId);
+      if (!unit) {
+        unassignedGroups.push(group);
+        return;
+      }
+
+      if (!mergedByUnitId.has(unit.id)) {
+        mergedByUnitId.set(unit.id, {
+          unit,
+          newDebts: [],
+          subtotalBase: 0,
+          subtotalInterest: 0,
+          subtotalDebt: 0,
+          sourceLabels: [],
+        });
+      }
+      const entry = mergedByUnitId.get(unit.id)!;
+      entry.newDebts.push(...group.newDebts);
+      entry.subtotalBase = Number((entry.subtotalBase + group.subtotalBase).toFixed(2));
+      entry.subtotalInterest = Number((entry.subtotalInterest + group.subtotalInterest).toFixed(2));
+      entry.subtotalDebt = Number((entry.subtotalDebt + group.subtotalDebt).toFixed(2));
+      entry.sourceLabels.push(group.sourceSheetName);
+    });
+
+    const assignedEntries = Array.from(mergedByUnitId.values());
+    const validPeriodsCount = assignedEntries.reduce((sum, e) => sum + e.newDebts.length, 0);
+    const totalBaseAmount = Number(assignedEntries.reduce((sum, e) => sum + e.subtotalBase, 0).toFixed(2));
+    const totalInterestAmount = Number(assignedEntries.reduce((sum, e) => sum + e.subtotalInterest, 0).toFixed(2));
+    const totalDebtAmount = Number(assignedEntries.reduce((sum, e) => sum + e.subtotalDebt, 0).toFixed(2));
+
+    // Unidades que NO figuran en el Excel y actualmente tienen deuda o saldo inicial en Firebase
+    const nonExcelUnitsWithStaleDebt = units.filter(u => {
+      if (mergedByUnitId.has(u.id)) return false;
+      const existingTotal = (u.debts || []).reduce((s, d) => s + (d.total || 0), 0) + (u.initialBalance || 0);
+      return (u.debts && u.debts.length > 0) || existingTotal > 0;
+    });
+
+    const unitsToZero = importMode === 'REPLACE' && clearOtherUnits ? nonExcelUnitsWithStaleDebt : [];
+
+    return {
+      assignedEntries,
+      unassignedGroups,
+      validPeriodsCount,
+      totalBaseAmount,
+      totalInterestAmount,
+      totalDebtAmount,
+      nonExcelUnitsWithStaleDebt,
+      unitsToZero,
+    };
+  }, [parsedWorkbook, unitAssignments, units, importMode, clearOtherUnits]);
+
   const handleConfirmImport = async () => {
-    if (!previewSummary || !consortium) return;
+    if (!parsedWorkbook || !resolvedImport || !consortium) return;
+
+    if (resolvedImport.assignedEntries.length === 0 && resolvedImport.unitsToZero.length === 0) {
+      alert("Asigná al menos una unidad para poder importar las deudas.");
+      return;
+    }
+
     setIsImportingToFirebase(true);
 
     try {
-      const finalUpdates = previewSummary.groupedUpdates.map(group => {
-        const unit = units.find(u => u.id === group.unitId);
-        const existingDebts = unit?.debts || [];
-        const finalDebts = importMode === 'REPLACE'
-          ? group.newDebts
-          : [...existingDebts, ...group.newDebts];
-        return {
-          unitId: group.unitId,
-          debts: finalDebts
-        };
+      const finalUpdates: { unitId: string; debts: DebtItem[]; initialBalance?: number }[] =
+        resolvedImport.assignedEntries.map(entry => {
+          const existingDebts = entry.unit.debts || [];
+          const finalDebts = importMode === 'REPLACE'
+            ? entry.newDebts
+            : [...existingDebts, ...entry.newDebts];
+          const updateObj: { unitId: string; debts: DebtItem[]; initialBalance?: number } = {
+            unitId: entry.unit.id,
+            debts: finalDebts,
+          };
+          if (importMode === 'REPLACE' && resetInitialBalance) {
+            updateObj.initialBalance = 0;
+          }
+          return updateObj;
+        });
+
+      // Limpiar a $0 las demás unidades si está activa la opción en modo Saneamiento
+      resolvedImport.unitsToZero.forEach(u => {
+        finalUpdates.push({
+          unitId: u.id,
+          debts: [],
+          initialBalance: 0,
+        });
       });
 
       await importDebtsBatch(consortium.id, finalUpdates);
 
-      // Actualizar estado en memoria
+      const updatesMap = new Map(finalUpdates.map(up => [up.unitId, up]));
+
+      // Actualizar estado en memoria e invalidar caché de React Query
       if (setUnits) {
         setUnits(prevUnits => prevUnits.map(u => {
-          const match = finalUpdates.find(up => up.unitId === u.id);
-          return match ? { ...u, debts: match.debts } : u;
+          const match = updatesMap.get(u.id);
+          if (!match) return u;
+          return {
+            ...u,
+            debts: match.debts,
+            initialBalance: match.initialBalance !== undefined ? match.initialBalance : u.initialBalance,
+          };
         }));
       }
 
       if (selectedUnit) {
-        const match = finalUpdates.find(up => up.unitId === selectedUnit.id);
+        const match = updatesMap.get(selectedUnit.id);
         if (match) {
-          setSelectedUnit({ ...selectedUnit, debts: match.debts });
+          setSelectedUnit({
+            ...selectedUnit,
+            debts: match.debts,
+            initialBalance: match.initialBalance !== undefined ? match.initialBalance : selectedUnit.initialBalance,
+          });
           setEditingDebts(match.debts);
         }
       }
 
+      await queryClient.invalidateQueries({ queryKey: ['units', consortium.id] });
+
       setIsImportModalOpen(false);
+      const zeroMsg = resolvedImport.unitsToZero.length > 0
+        ? `\n• Se pusieron en $0 (Al día) ${resolvedImport.unitsToZero.length} unidad(es) que no figuraban con deuda en el Excel.`
+        : '';
       const alertMsg = importMode === 'REPLACE'
-        ? `¡Saneamiento exitoso!\n\nSe reemplazó el historial de ${finalUpdates.length} unidades funcionales (${previewSummary.validRowsCount} períodos de deuda) por un total de ${formatCurrency(previewSummary.totalDebtAmount)}.`
-        : `¡Importación exitosa!\n\nSe anexaron ${previewSummary.validRowsCount} períodos de deuda a ${finalUpdates.length} unidades funcionales por un total de ${formatCurrency(previewSummary.totalDebtAmount)}.`;
+        ? `¡Saneamiento exitoso!\n\n• Se reemplazó la deuda de ${resolvedImport.assignedEntries.length} unidad(es) (${resolvedImport.validPeriodsCount} períodos) por un total de ${formatCurrency(resolvedImport.totalDebtAmount)}.${zeroMsg}`
+        : `¡Importación exitosa!\n\n• Se anexaron ${resolvedImport.validPeriodsCount} períodos de deuda a ${resolvedImport.assignedEntries.length} unidad(es) por un total de ${formatCurrency(resolvedImport.totalDebtAmount)}.`;
 
       alert(alertMsg);
-      setPreviewSummary(null);
+      setParsedWorkbook(null);
+      setUnitAssignments({});
     } catch (error) {
       console.error("Error al guardar en Firebase:", error);
       alert("Error al guardar la importación en Firebase. Revisa tu conexión a internet.");
@@ -599,7 +538,7 @@ const DebtorsView: React.FC<DebtorsViewProps> = ({ units, setUnits, history, pay
           <button
             onClick={() => fileInputRef.current?.click()}
             className="flex items-center gap-2 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-colors shadow-sm"
-            title="Importar deudas históricas masivas desde Excel"
+            title="Importar deudas desde tu planilla Excel (hojas DEUDA Depto X o plantilla simple)"
           >
             <FileSpreadsheet className="w-4 h-4" />
             Importar Deudas (Excel)
@@ -988,21 +927,34 @@ const DebtorsView: React.FC<DebtorsViewProps> = ({ units, setUnits, history, pay
       )}
 
       {/* MODAL RESUMEN DE IMPORTACIÓN DE DEUDAS (EXCEL) */}
-      {isImportModalOpen && previewSummary && (
+      {isImportModalOpen && parsedWorkbook && resolvedImport && (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 backdrop-blur-sm animate-in fade-in">
-          <div className="bg-white rounded-2xl max-w-2xl w-full p-6 shadow-2xl border border-slate-100 flex flex-col max-h-[90vh]">
+          <div className="bg-white rounded-2xl max-w-3xl w-full p-6 shadow-2xl border border-slate-100 flex flex-col max-h-[92vh]">
             <div className="flex items-center justify-between pb-4 border-b border-slate-100">
               <div className="flex items-center gap-3">
                 <div className="p-2.5 bg-emerald-50 text-emerald-600 rounded-xl">
                   <FileSpreadsheet className="w-6 h-6" />
                 </div>
                 <div>
-                  <h3 className="font-black text-slate-800 text-xl">Resumen de Importación de Deudas</h3>
-                  <p className="text-xs text-slate-500">Revisa los datos antes de actualizar la base de datos en Firebase.</p>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="font-black text-slate-800 text-xl">Resumen de Importación de Deudas</h3>
+                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider ${
+                      parsedWorkbook.format === 'MULTI_SHEET_DEUDA'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-indigo-100 text-indigo-800'
+                    }`}>
+                      {parsedWorkbook.format === 'MULTI_SHEET_DEUDA'
+                        ? `Planilla Multi-Hoja (${parsedWorkbook.detectedSheets.length} hojas DEUDA)`
+                        : 'Plantilla Simple'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Revisá las unidades detectadas y sus períodos antes de actualizar Firebase.
+                  </p>
                 </div>
               </div>
               <button 
-                onClick={() => { setIsImportModalOpen(false); setPreviewSummary(null); }}
+                onClick={() => { setIsImportModalOpen(false); setParsedWorkbook(null); }}
                 className="p-2 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-100 transition-colors"
               >
                 <X className="w-5 h-5" />
@@ -1013,34 +965,49 @@ const DebtorsView: React.FC<DebtorsViewProps> = ({ units, setUnits, history, pay
               {/* Tarjetas de métricas */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
-                  <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Unidades</p>
-                  <p className="text-lg font-black text-slate-800">{previewSummary.affectedUnitsCount}</p>
+                  <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">UF con Deuda</p>
+                  <p className="text-lg font-black text-slate-800">{resolvedImport.assignedEntries.length}</p>
                 </div>
                 <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
                   <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Períodos</p>
-                  <p className="text-lg font-black text-indigo-600">{previewSummary.validRowsCount}</p>
+                  <p className="text-lg font-black text-indigo-600">{resolvedImport.validPeriodsCount}</p>
                 </div>
                 <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
                   <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Capital Base</p>
-                  <p className="text-base font-black text-slate-700">{formatCurrency(previewSummary.totalBaseAmount)}</p>
+                  <p className="text-base font-black text-slate-700">{formatCurrency(resolvedImport.totalBaseAmount)}</p>
                 </div>
                 <div className="bg-red-50 p-3 rounded-xl border border-red-200">
                   <p className="text-[10px] text-red-600 uppercase font-bold tracking-wider">Deuda Total</p>
-                  <p className="text-base font-black text-red-700">{formatCurrency(previewSummary.totalDebtAmount)}</p>
+                  <p className="text-base font-black text-red-700">{formatCurrency(resolvedImport.totalDebtAmount)}</p>
                 </div>
               </div>
 
-              {/* Advertencia de filas ignoradas / unidades inexistentes */}
-              {previewSummary.ignoredRows.length > 0 && (
+              {/* Advertencia de hojas/unidades sin asignar */}
+              {resolvedImport.unassignedGroups.length > 0 && (
+                <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">
+                      Hay {resolvedImport.unassignedGroups.length} hoja(s)/grupo(s) sin vincular automáticamente.
+                    </p>
+                    <p className="text-[11px] text-amber-800 mt-0.5">
+                      Elegí la unidad funcional correspondiente en el desplegable de abajo para incluirla, o dejala sin asignar para omitirla.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Advertencia de filas ignoradas */}
+              {parsedWorkbook.ignoredRows.length > 0 && (
                 <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-800 space-y-2">
                   <div className="flex items-center gap-2 font-bold text-amber-900">
                     <AlertTriangle className="w-4 h-4 text-amber-600 flex-shrink-0" />
-                    <span>Se omitirán {previewSummary.ignoredRows.length} fila(s) con errores o unidades no encontradas:</span>
+                    <span>Se omitirán {parsedWorkbook.ignoredRows.length} fila(s) con datos incompletos:</span>
                   </div>
                   <div className="max-h-24 overflow-y-auto pl-6 space-y-1 text-[11px]">
-                    {previewSummary.ignoredRows.map((ign, idx) => (
+                    {parsedWorkbook.ignoredRows.map((ign, idx) => (
                       <p key={idx}>
-                        • Fila {ign.rowNumber} (Unidad: <strong>"{ign.unitNumber}"</strong>): {ign.errorMessage}
+                        • [{ign.sheetName}] Fila {ign.rowNumber} ({ign.unitNumber}): {ign.errorMessage}
                       </p>
                     ))}
                   </div>
@@ -1048,8 +1015,8 @@ const DebtorsView: React.FC<DebtorsViewProps> = ({ units, setUnits, history, pay
               )}
 
               {/* Selector de modo: Saneamiento vs Anexo */}
-              <div className="p-4 bg-indigo-50/50 rounded-xl border border-indigo-100">
-                <p className="text-xs font-bold text-indigo-900 mb-2">Selecciona el modo de actualización:</p>
+              <div className="p-4 bg-indigo-50/50 rounded-xl border border-indigo-100 space-y-3">
+                <p className="text-xs font-bold text-indigo-900">Modo de actualización en la plataforma:</p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <label className={`p-3 rounded-lg border cursor-pointer transition-all flex items-start gap-2.5 ${importMode === 'REPLACE' ? 'bg-white border-indigo-500 shadow-sm ring-1 ring-indigo-500' : 'bg-slate-50/60 border-slate-200 hover:bg-white'}`}>
                     <input
@@ -1062,7 +1029,7 @@ const DebtorsView: React.FC<DebtorsViewProps> = ({ units, setUnits, history, pay
                     />
                     <div>
                       <p className="text-xs font-bold text-slate-800">Reemplazar Historial (Saneamiento)</p>
-                      <p className="text-[11px] text-slate-500 mt-0.5">Sobrescribe las deudas anteriores de las unidades del Excel por este nuevo desglose.</p>
+                      <p className="text-[11px] text-slate-500 mt-0.5">Sobrescribe las deudas actuales por los valores reales de tu Excel.</p>
                     </div>
                   </label>
 
@@ -1077,57 +1044,198 @@ const DebtorsView: React.FC<DebtorsViewProps> = ({ units, setUnits, history, pay
                     />
                     <div>
                       <p className="text-xs font-bold text-slate-800">Anexar a Deudas Existentes</p>
-                      <p className="text-[11px] text-slate-500 mt-0.5">Conserva las deudas anteriores y agrega las del Excel como nuevos períodos.</p>
+                      <p className="text-[11px] text-slate-500 mt-0.5">Conserva las deudas actuales y agrega las del Excel como períodos adicionales.</p>
                     </div>
                   </label>
                 </div>
+
+                {/* Opciones de saneamiento total en modo REPLACE */}
+                {importMode === 'REPLACE' && (
+                  <div className="pt-2 border-t border-indigo-100 space-y-2">
+                    <label className="flex items-start gap-2.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={clearOtherUnits}
+                        onChange={(e) => setClearOtherUnits(e.target.checked)}
+                        className="mt-0.5 rounded text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <div className="text-xs">
+                        <span className="font-bold text-slate-800">
+                          Poner en $0 (Al día) a las demás unidades que NO tienen deuda en este Excel
+                        </span>
+                        {resolvedImport.nonExcelUnitsWithStaleDebt.length > 0 ? (
+                          <p className="text-[11px] text-slate-600 mt-0.5">
+                            Se limpiará la deuda desactualizada de {resolvedImport.nonExcelUnitsWithStaleDebt.length} unidad(es):{' '}
+                            <span className="font-semibold text-slate-800">
+                              {resolvedImport.nonExcelUnitsWithStaleDebt.map(u => `UF ${u.unitNumber}`).join(', ')}
+                            </span>.
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-emerald-700 mt-0.5">
+                            Las demás unidades del consorcio ya se encuentran en $0.
+                          </p>
+                        )}
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={resetInitialBalance}
+                        onChange={(e) => setResetInitialBalance(e.target.checked)}
+                        className="mt-0.5 rounded text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <div className="text-xs">
+                        <span className="font-bold text-slate-800">
+                          Limpiar "Saldo Inicial" previo en las unidades importadas
+                        </span>
+                        <p className="text-[11px] text-slate-500 mt-0.5">
+                          Recomendado para evitar que un saldo inicial viejo se sume dos veces al desglose del Excel.
+                        </p>
+                      </div>
+                    </label>
+                  </div>
+                )}
               </div>
 
-              {/* Vista previa de unidades a importar */}
+              {/* Vista previa de unidades/hojas detectadas con selector de vinculación y desglose expandible */}
               <div>
-                <p className="text-xs font-bold text-slate-700 mb-2">Detalle de Unidades a Modificar:</p>
-                <div className="border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-100 max-h-48 overflow-y-auto">
-                  {previewSummary.groupedUpdates.map(group => (
-                    <div key={group.unitId} className="p-3 flex items-center justify-between text-xs hover:bg-slate-50">
-                      <div>
-                        <p className="font-bold text-slate-800">Unidad {group.unitNumber}</p>
-                        <p className="text-slate-500 text-[11px]">{group.ownerName} • {group.newDebts.length} período(s) en Excel</p>
+                <p className="text-xs font-bold text-slate-700 mb-2">
+                  Detalle de Hojas / Unidades Detectadas ({parsedWorkbook.groups.length}) — hacé clic en una fila para ver sus períodos:
+                </p>
+                <div className="border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-100 max-h-64 overflow-y-auto">
+                  {parsedWorkbook.groups.map(group => {
+                    const assignedId = unitAssignments[group.groupKey] || '';
+                    const matchedUnit = units.find(u => u.id === assignedId);
+                    const isExpanded = expandedGroupKey === group.groupKey;
+
+                    return (
+                      <div key={group.groupKey} className={`${!matchedUnit ? 'bg-amber-50/40' : 'bg-white'}`}>
+                        <div className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs hover:bg-slate-50 transition-colors">
+                          <div className="flex items-start gap-2 min-w-0 flex-1">
+                            <button
+                              type="button"
+                              onClick={() => setExpandedGroupKey(isExpanded ? null : group.groupKey)}
+                              className="mt-0.5 p-0.5 text-slate-400 hover:text-indigo-600 rounded"
+                              title="Ver detalle de períodos"
+                            >
+                              {isExpanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                            </button>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-bold text-slate-800">
+                                  {parsedWorkbook.format === 'MULTI_SHEET_DEUDA'
+                                    ? `Hoja "${group.sourceSheetName}"`
+                                    : `Excel: "${group.sourceUnitLabel}"`}
+                                </span>
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                                  {group.newDebts.length} período(s)
+                                </span>
+                              </div>
+                              <div className="mt-1.5 flex items-center gap-2 flex-wrap">
+                                <span className="text-[11px] text-slate-500">Vincular a:</span>
+                                <select
+                                  value={assignedId}
+                                  onChange={(e) => setUnitAssignments(prev => ({ ...prev, [group.groupKey]: e.target.value }))}
+                                  className={`text-xs font-bold rounded-lg px-2 py-1 border outline-none focus:ring-2 focus:ring-indigo-500 ${
+                                    matchedUnit
+                                      ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                                      : 'bg-amber-50 border-amber-400 text-amber-900'
+                                  }`}
+                                >
+                                  <option value="">-- Omitir (No importar) --</option>
+                                  {units.map(u => (
+                                    <option key={u.id} value={u.id}>
+                                      UF {u.unitNumber} — {u.ownerName}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              {group.summaryDiscrepancyNote && (
+                                <p className="text-[10px] text-indigo-700 bg-indigo-50 border border-indigo-100 rounded px-2 py-1 mt-1.5 flex items-start gap-1.5">
+                                  <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-indigo-500" />
+                                  <span>{group.summaryDiscrepancyNote}</span>
+                                </p>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="text-right shrink-0 pl-6 sm:pl-0">
+                            <p className="font-black text-slate-900 text-sm">{formatCurrency(group.subtotalDebt)}</p>
+                            <p className="text-[10px] text-slate-500">
+                              Base: {formatCurrency(group.subtotalBase)} | Mora: {formatCurrency(group.subtotalInterest)}
+                            </p>
+                          </div>
+                        </div>
+
+                        {isExpanded && (
+                          <div className="px-4 pb-3 pt-1 bg-slate-50 border-t border-slate-100">
+                            <table className="w-full text-[11px]">
+                              <thead className="text-slate-400 uppercase border-b border-slate-200">
+                                <tr>
+                                  <th className="py-1 text-left">Período</th>
+                                  <th className="py-1 text-right">Base</th>
+                                  <th className="py-1 text-right">Interés (%)</th>
+                                  <th className="py-1 text-right">Total</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-200/60">
+                                {group.newDebts.map(d => (
+                                  <tr key={d.id}>
+                                    <td className="py-1 font-medium text-slate-700 capitalize">{d.period}</td>
+                                    <td className="py-1 text-right text-slate-600">{formatCurrency(d.baseAmount)}</td>
+                                    <td className="py-1 text-right text-amber-700">
+                                      {formatCurrency(d.interestAmount)} ({d.interestRate}%)
+                                    </td>
+                                    <td className="py-1 text-right font-bold text-slate-900">{formatCurrency(d.total)}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
                       </div>
-                      <div className="text-right">
-                        <p className="font-bold text-slate-900">{formatCurrency(group.subtotalDebt)}</p>
-                        <p className="text-[10px] text-slate-400">Base: {formatCurrency(group.subtotalBase)} | Int: {formatCurrency(group.subtotalInterest)}</p>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             </div>
 
-            <div className="pt-4 border-t border-slate-100 flex items-center justify-end gap-3">
-              <button
-                onClick={() => { setIsImportModalOpen(false); setPreviewSummary(null); }}
-                disabled={isImportingToFirebase}
-                className="px-5 py-2.5 text-slate-600 font-bold hover:bg-slate-100 rounded-xl transition-colors text-xs"
-              >
-                Cancelar
-              </button>
-              <button
-                onClick={handleConfirmImport}
-                disabled={isImportingToFirebase}
-                className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-md transition-all flex items-center gap-2 text-xs disabled:opacity-50"
-              >
-                {isImportingToFirebase ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    Guardando en Firebase...
-                  </>
-                ) : (
-                  <>
-                    <CheckCircle2 className="w-4 h-4" />
-                    Confirmar e Importar ({previewSummary.validRowsCount} deudas)
-                  </>
+            <div className="pt-4 border-t border-slate-100 flex items-center justify-between gap-3 flex-wrap">
+              <div className="text-[11px] text-slate-500">
+                {resolvedImport.unitsToZero.length > 0 && (
+                  <span>
+                    Se actualizarán <strong>{resolvedImport.assignedEntries.length}</strong> UF con deuda y se pondrán en $0{' '}
+                    <strong>{resolvedImport.unitsToZero.length}</strong> UF al día.
+                  </span>
                 )}
-              </button>
+              </div>
+              <div className="flex items-center gap-3">
+                <button
+                  onClick={() => { setIsImportModalOpen(false); setParsedWorkbook(null); }}
+                  disabled={isImportingToFirebase}
+                  className="px-5 py-2.5 text-slate-600 font-bold hover:bg-slate-100 rounded-xl transition-colors text-xs"
+                >
+                  Cancelar
+                </button>
+                <button
+                  onClick={handleConfirmImport}
+                  disabled={isImportingToFirebase || (resolvedImport.assignedEntries.length === 0 && resolvedImport.unitsToZero.length === 0)}
+                  className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-md transition-all flex items-center gap-2 text-xs disabled:opacity-50"
+                >
+                  {isImportingToFirebase ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      Guardando en Firebase...
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="w-4 h-4" />
+                      Confirmar e Importar ({resolvedImport.validPeriodsCount} períodos)
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </div>
         </div>
